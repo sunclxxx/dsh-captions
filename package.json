@@ -1,0 +1,65 @@
+{
+  "name": "dsh-captions",
+  "displayName": "DSH Live Captions",
+  "version": "0.1.0",
+  "description": "Real-time desktop bilingual live captions & streaming AI translation plugin for DeepSeek Harness (dsh) — bridges Windows 11 Live Captions with all available DSH LLM models and keeps all settings inside DSH.",
+  "author": "sunclxxx",
+  "license": "MIT",
+  "icon": "./icon.svg",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sunclxxx/dsh-captions.git"
+  },
+  "homepage": "https://github.com/sunclxxx/dsh-captions#readme",
+  "bugs": {
+    "url": "https://github.com/sunclxxx/dsh-captions/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "lib/index.js",
+  "bin": {
+    "dsh-captions": "bin/dsh-captions.js"
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "live-captions",
+    "subtitle",
+    "translation",
+    "windows"
+  ],
+  "files": [
+    "icon.svg",
+    "bin",
+    "lib",
+    "native",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/plugin.test.mjs",
+    "build": "node bin/dsh-captions.js build"
+  }
+}

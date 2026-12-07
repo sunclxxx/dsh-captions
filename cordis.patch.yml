@@ -1,0 +1,7 @@
+# dsh-captions bundle patch
+# Auto-mounts the host plugin and web settings UI when installed via:
+#   dsh plugin --profile web add ./dsh-captions
+- insert:
+    - id: dsh-captions
+      name: 'dsh-captions'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'dsh-captions' && e.options.id !== 'dsh-captions' && !e.disabled)"
