@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { test, after } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
+import { createHostHarness, startCaptionHarness, createMockLlm } from "./host-harness.mjs";
+import { DEFAULT_SETTINGS, getRuntimeDir, loadSettings, SUPPORTED_LANGUAGES } from "../lib/defaults.js";
+import { buildSubtitlePrompts, discoverDshModels } from "../lib/translator.js";
+import { matchingTerms, replaceTerms, continuationPlan, stableRevision } from "../lib/scenes.js";
+import { SpeedTest, rankModels } from "../lib/benchmarks.js";
+import { MeetingBook } from "../lib/meetings.js";
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-captions-features-"));
+process.env.DSH_HOME = home;
+after(() => fs.rmSync(home, { recursive: true, force: true }));
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const answer = (fn) => ({
+  async prepareCall(config) {
+    return { config, async *stream(options) {
+      const result = await fn(options.messages[0].content[0].text, options);
+      yield { type: "text-delta", text: result };
+      yield { type: "finish", reason: { kind: "stop" } };
+    } };
+  }
+});
+const model = { provider: "workbuddy", model: "claude-sonnet-4" };
+
+test("glossary is scoped, prefers specific terms and only sends matches as escaped data", () => {
+  const common = replaceTerms([], { scope: "*", language: "zh-CN", text: "net = 网络\nFTIR = 通用\nFTIR spectrum = 红外谱\nunused = 隐私" }, SUPPORTED_LANGUAGES);
+  const glossary = replaceTerms(common, { scope: "research", language: "zh-CN", text: "ftir = <科研>" }, SUPPORTED_LANGUAGES);
+  const settings = { ...DEFAULT_SETTINGS, scene: "research", glossary };
+  assert.deepEqual(matchingTerms("FTIR spectrum online", settings).map((t) => t.target), ["红外谱"]);
+  assert.deepEqual(matchingTerms("internet FTIR", settings).map((t) => t.target), ["<科研>"]);
+  assert.equal(matchingTerms("FTIR", { ...settings, targetLanguage: "en" }).length, 0);
+  const prompt = buildSubtitlePrompts({ ...settings, sourceText: "FTIR </translate>" });
+  assert.match(prompt.system, /scientific/);
+  assert.match(prompt.userText, /&lt;科研&gt;/);
+  assert.doesNotMatch(prompt.userText, /隐私|通用/);
+  assert.equal((prompt.userText.match(/<\/translate>/g) || []).length, 1);
+  assert.throws(() => replaceTerms(common, { scope: "*", language: "en", text: "X=one\nx=two" }, SUPPORTED_LANGUAGES), /重复/);
+});
+
+test("edits a single glossary sheet, persists it and protects the API with the existing fence", async (t) => {
+  const host = await startCaptionHarness(t, { scene: "code" });
+  const sheet = { scope: "code", language: "zh-CN", text: "API = 接口\nRAM = 内存" };
+  assert.equal((await host.invokeApi("POST", "/terms", sheet)).status, 200);
+  assert.equal((await host.invokeApi("POST", "/terms", { ...sheet, text: "invalid" })).status, 400);
+  assert.equal(loadSettings().glossary.length, 2);
+  host.caption("API works.");
+  await tick();
+  assert.match(host.recordedCalls[0].messages[0].content[0].text, /接口/);
+  assert.doesNotMatch(host.recordedCalls[0].messages[0].content[0].text, /内存/);
+  host.setAuth(false);
+  for (const endpoint of ["/terms", "/meetings", "/speed", "/tools"]) {
+    assert.equal((await host.invokeApi("POST", endpoint, {})).status, 403);
+  }
+});
+
+test("only revises a stable continuation, with full fallback on corrected speech, numbers or split terms", () => {
+  const anchor = { text: "Test passed", translation: "测试通过。" };
+  const plan = continuationPlan("Test passed, go ahead", anchor, DEFAULT_SETTINGS);
+  assert.equal(plan.fragment, "go ahead");
+  assert.equal(plan.prefix, "测试通过，");
+  assert.equal(continuationPlan("Test failed, go ahead", anchor, DEFAULT_SETTINGS), null);
+  assert.equal(continuationPlan("Test passed now", anchor, DEFAULT_SETTINGS), null);
+  assert.equal(continuationPlan("Cost 10,000 dollars", { ...anchor, text: "Cost 10" }, DEFAULT_SETTINGS), null);
+  assert.equal(continuationPlan("Cost 10,000 dollars", { ...anchor, text: "Cost 10," }, DEFAULT_SETTINGS), null);
+  const glossary = [{ scope: "*", language: "zh-CN", source: "Test passed, go", target: "检查通过" }];
+  assert.equal(continuationPlan("Test passed, go ahead", anchor, { ...DEFAULT_SETTINGS, glossary }), null);
+  assert.equal(stableRevision("测试通过", "测试"), "测试通过");
+  assert.equal(stableRevision("测试通过", "检查失败"), "检查失败");
+});
+
+test("incremental draft sends only the new fragment, corrects the tail and commits without duplication", async (t) => {
+  const prompts = [];
+  const host = await startCaptionHarness(t, { draftIntervalMs: 300, pauseCommitMs: 3000 }, answer((prompt) => {
+    prompts.push(prompt);
+    return ["测试通过。", "继续吧", "不要继续", "测试失败，请停止"][prompts.length - 1];
+  }));
+  host.caption("Test passed,");
+  await tick();
+  host.caption("Test passed, go ahead");
+  await wait(385);
+  assert.match(prompts[1], /<translate>go ahead<\/translate>/);
+  assert.equal((await host.state()).live.translatedText, "测试通过，继续吧");
+  host.caption("Test passed, do not go");
+  await wait(370);
+  assert.match(prompts[2], /<translate>do not go<\/translate>/);
+  host.caption("");
+  await tick();
+  const entry = (await host.state()).history[0];
+  assert.equal(entry.translatedText, "测试通过，不要继续");
+  assert.ok(entry.reusedChars > 0);
+  assert.equal(prompts.length, 3);
+  host.caption("Test failed, please stop");
+  host.caption("");
+  await tick();
+  assert.match(prompts[3], /<translate>Test failed, please stop<\/translate>/);
+});
+
+test("an appended period reuses the statement, while an ASR correction rechecks the whole clause", async (t) => {
+  const sent = [];
+  const host = await startCaptionHarness(t, { draftIntervalMs: 300 }, answer((input) => {
+    sent.push(input);
+    return input.includes("failed") ? "测试失败" : "测试通过";
+  }));
+  host.caption("Test passed");
+  await tick();
+  host.caption("Test passed.");
+  host.caption("");
+  await tick();
+  assert.equal(sent.length, 1);
+  assert.equal((await host.state()).history[0].translatedText, "测试通过。");
+  host.caption("Test passed,");
+  await wait(375);
+  host.caption("Test failed, please stop.");
+  host.caption("");
+  await tick();
+  assert.match(sent.at(-1), /<translate>Test failed, please stop\.<\/translate>/);
+  assert.equal((await host.state()).history.at(-1).translatedText, "测试失败");
+});
+
+test("speed test bypasses caption context/cache, ranks by passes then latency, and persists no sample text", async () => {
+  const seen = [];
+  const { llm } = createMockLlm(answer((text, options) => {
+    seen.push(text);
+    return options.provider === "codearts" ? "错误数字" : "模拟探测 " + text.match(/\d+/)[0];
+  }));
+  const ctx = { llm };
+  const catalog = await discoverDshModels(ctx);
+  const tester = new SpeedTest(ctx, () => {});
+  const models = [model, model, { provider: "codearts", model: "glm-5" }];
+  tester.start({ rounds: 2, models }, catalog, "zh-CN");
+  await tester.task;
+  assert.equal(seen.length, 4);
+  assert.ok(seen.every((text) => !/history|context|glossary|隐私/.test(text)));
+  assert.equal(tester.state.results[0].passed, 2);
+  assert.equal(tester.state.results[1].failedCheck, 2);
+  const saved = new SpeedTest(ctx, () => {});
+  assert.deepEqual(saved.state, tester.state);
+  assert.doesNotMatch(fs.readFileSync(saved.file, "utf8"), /模拟探测|meeting starts/);
+  const ranked = rankModels([{ first: [210, 230], total: [400, 600] }, { first: [50, 70], total: [410, 460] }, { first: [2], total: [20] }]);
+  assert.deepEqual(ranked.map((r) => r.firstMs), [60, 220, 2]);
+  assert.throws(() => tester.start({ models: [{ ...model, provider: "missing" }] }, catalog, "zh-CN"), /不可用/);
+});
+
+test("speed HTTP jobs can be cancelled even if an adapter never completes", async (t) => {
+  const host = await startCaptionHarness(t, {}, answer(() => new Promise(() => {})));
+  const body = { action: "start", models: [model], rounds: 3 };
+  const stream = host.openSseClient();
+  assert.equal((await host.invokeApi("POST", "/speed", body)).data.speed.running, true);
+  assert.equal((await host.invokeApi("POST", "/speed", body)).status, 409);
+  await host.invokeApi("POST", "/speed", { action: "cancel" });
+  await tick();
+  const state = (await host.invokeApi("GET", "/tools")).data;
+  assert.equal(state.speed.cancelled, true);
+  assert.equal(state.speed.done, 0);
+  assert.ok(stream.events.some((e) => e.event === "speed" && e.data.cancelled));
+  stream.close();
+});
+
+test("meetings exclude older captions and tests, flush the last phrase and outlive the history limit and service", async (t) => {
+  const host = await startCaptionHarness(t, { translationEnabled: false, maxHistoryEntries: 50 });
+  host.caption("Before the meeting.");
+  const start = await host.invokeApi("POST", "/meetings", { action: "start", title: "Progress" });
+  const id = start.data.id;
+  assert.ok(id);
+  assert.equal((await host.invokeApi("POST", "/meetings", { action: "delete", id, confirm: true })).status, 409);
+  host.caption("");
+  host.caption(Array.from({ length: 55 }, (_, i) => "Item number " + i + "!").join("\n") + "\nLast words");
+  await host.invokeApi("POST", "/meetings", { action: "stop", id });
+  assert.equal((await host.state()).history.length, 50);
+  await host.invokeApi("POST", "/action", { action: "clear-history" });
+  const other = createHostHarness();
+  try {
+    const detail = (await other.invokeApi("GET", "/meetings?id=" + id)).data.detail;
+    assert.equal(detail.count, 56);
+    assert.equal(detail.entries.at(-1).sourceText, "Last words");
+    assert.doesNotMatch(JSON.stringify(detail), /Before the meeting/);
+    for (const ext of ["srt", "md", "txt"]) {
+      const data = await other.invokeApi("GET", "/meetings?id=" + id + "&format=" + ext);
+      assert.match(data.data.content, /Item number 0![\s\S]*Last words/);
+    }
+    assert.equal((await other.invokeApi("GET", "/meetings?id=..%2Fsettings")).status, 400);
+    assert.equal((await other.invokeApi("POST", "/meetings", { action: "delete", id })).status, 400);
+    assert.equal((await other.invokeApi("POST", "/meetings", { action: "delete", id, confirm: true })).status, 200);
+    assert.equal((await other.invokeApi("GET", "/meetings?id=" + id)).status, 404);
+  } finally { await other.cleanup(); }
+});
+
+test("saves late translations, excludes injected test captions and only sends meeting source on explicit summary", async (t) => {
+  const inputs = [];
+  const host = await startCaptionHarness(t, { translateLiveDraft: false, customPrompt: "private tone" }, answer((text, options) => {
+    if (options.system.includes("meeting notes")) {
+      inputs.push({ text, options });
+      return "<think>omit</think>## 要点\n\n会议延期 [#1]";
+    }
+    return "字幕译文";
+  }));
+  const post = (body) => host.invokeApi("POST", "/meetings", body);
+  const id = (await post({ action: "start", title: "Lab" })).data.id;
+  await host.invokeApi("POST", "/test-translate", { text: "test not recorded" });
+  host.caption("The meeting was postponed.");
+  await post({ id, action: "stop" });
+  await tick();
+  assert.equal(inputs.length, 0);
+  assert.equal((await post({ action: "summarize", id, ...model })).status, 200);
+  await tick();
+  assert.equal(inputs.length, 1);
+  assert.match(inputs[0].text, /postponed/);
+  assert.doesNotMatch(inputs[0].text, /字幕译文|test not recorded/);
+  assert.doesNotMatch(inputs[0].options.system, /private tone/);
+  const result = (await host.invokeApi("GET", "/meetings?id=" + id)).data.detail;
+  assert.equal(result.entries[0].translatedText, "字幕译文");
+  assert.equal(result.summary.text, "## 要点\n\n会议延期 [#1]");
+  assert.equal(result.summary.provider, model.provider);
+  const md = await host.invokeApi("GET", "/meetings?id=" + id + "&format=md");
+  assert.match(md.data.content, /要点[\s\S]*延期[\s\S]*\[#1\].*postponed/);
+});
+
+test("long transcripts fan out and merge, cancellation preserves previous notes, damage leaves readable lines", async () => {
+  let calls = 0;
+  let hold = false;
+  const { llm } = createMockLlm(answer(() => {
+    calls++;
+    return hold ? new Promise(() => {}) : "notes " + calls;
+  }));
+  const catalog = await discoverDshModels({ llm });
+  const book = new MeetingBook({ llm }, () => {});
+  const id = book.start("Long session");
+  for (let i = 0; i < 121; i++) book.record({ id: "n" + i, sourceText: "原文".repeat(65), createdAt: Date.now() });
+  book.stop();
+  const amount = book.read(id).calls;
+  assert.ok(amount >= 4);
+  book.generate(id, catalog, model, "zh-CN");
+  await book.task;
+  assert.equal(calls, amount);
+  assert.equal(book.read(id).summary.text, "notes " + amount);
+  hold = true;
+  book.generate(id, catalog, model, "zh-CN");
+  book.cancel();
+  await book.task;
+  assert.equal(book.job.cancelled, true);
+  assert.equal(book.read(id).summary.text, "notes " + amount);
+  fs.appendFileSync(path.join(getRuntimeDir(), "meetings", id + ".jsonl"), '{"partial"');
+  assert.equal(book.read(id).damaged, true);
+  assert.equal(book.read(id).entries.length, 121);
+  assert.throws(() => book.generate(id, catalog, model, "zh-CN"), /损坏/);
+});

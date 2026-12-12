@@ -1,7 +1,7 @@
 {
   "name": "dsh-captions",
   "displayName": "DSH Live Captions",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Real-time desktop bilingual live captions & streaming AI translation plugin for DeepSeek Harness (dsh) — bridges Windows 11 Live Captions with all available DSH LLM models and keeps all settings inside DSH.",
   "author": "sunclxxx",
   "license": "MIT",
@@ -59,7 +59,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node test/plugin.test.mjs",
+    "test": "node --test test/plugin.test.mjs test/features.mjs",
     "benchmark": "node test/benchmark.mjs",
     "build": "node bin/dsh-captions.js build"
   }

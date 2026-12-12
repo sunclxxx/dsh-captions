@@ -3366,6 +3366,7 @@ namespace DshCaptions
         private CatalogState _catalog = new CatalogState();
         private List<RenderItem> _items = new List<RenderItem>();
         private string _statusHint = "实时字幕已静默就绪 · 正在聆听音频...";
+        private bool _recording;
         private bool _dragging = false;
         private bool _snapCenterGuide = false;
         private Point _dragCursorStart;
@@ -3925,8 +3926,9 @@ namespace DshCaptions
             RenderLayered();
         }
 
-        public void UpdateContent(List<RenderItem> items, string statusHint)
+        public void UpdateContent(List<RenderItem> items, string statusHint, bool recording)
         {
+            _recording = recording;
             _items = items ?? new List<RenderItem>();
             if (statusHint != null) _statusHint = statusHint;
             RenderLayered();
@@ -4462,7 +4464,7 @@ namespace DshCaptions
                  .Append('|').Append(showToolbar ? 'B' : '0').Append('|').Append(_hoverBtnId ?? "")
                  .Append('|').Append(_snapCenterGuide ? 'S' : '0').Append('|').Append(_resizeEdge)
                  .Append('|').Append(_catalog.activeModelName).Append('|').Append(_catalog.activeEffectiveEffort)
-                 .Append('|').Append(_statusHint ?? "");
+                 .Append('|').Append(_recording).Append('|').Append(_statusHint ?? "");
             int sigStart = Math.Max(0, _items.Count - _cfg.maxLines);
             for (int i = sigStart; i < _items.Count; i++)
             {
@@ -4760,6 +4762,12 @@ namespace DshCaptions
                         }
                     }
 
+                    // A persistent marker stays visible even in click-through mode.
+                    if (_recording && !showToolbar)
+                    {
+                        using (var mark = new SolidBrush(Color.FromArgb(245, 244, 63, 74)))
+                            g.FillEllipse(mark, cardX + 14f * _dpiScale, cardY + 14f * _dpiScale, 7f * _dpiScale, 7f * _dpiScale);
+                    }
                     // Unlocked hover toolbar
                     if (showToolbar)
                     {
@@ -4794,7 +4802,10 @@ namespace DshCaptions
                         float dotSz = 5.5f * _dpiScale;
                         float lx = bxBrand + brandSz + 7f * _dpiScale;
                         float ly = cardY + 8f * _dpiScale + (btnSz - dotSz) * 0.5f;
-                        using (var db = new SolidBrush(_cfg.translationEnabled ? Color.FromArgb(230, 52, 211, 153) : Color.FromArgb(200, 148, 163, 184)))
+                        if (_recording && _resizeEdge == 0 && string.IsNullOrEmpty(_hoverBtnId))
+                            leftLabel = "记录中 · " + leftLabel;
+                        using (var db = new SolidBrush(_recording ? Color.FromArgb(245, 244, 63, 74) :
+                            (_cfg.translationEnabled ? Color.FromArgb(230, 52, 211, 153) : Color.FromArgb(200, 148, 163, 184))))
                         {
                             g.FillEllipse(db, lx, ly, dotSz, dotSz);
                         }
@@ -5124,9 +5135,11 @@ namespace DshCaptions
                                 }
                                 object statusObj;
                                 string hint = msg.TryGetValue("statusHint", out statusObj) && statusObj is string ? (string)statusObj : null;
+                                object recordingObj;
+                                bool recording = msg.TryGetValue("recording", out recordingObj) && recordingObj is bool && (bool)recordingObj;
                                 if (form.IsHandleCreated && !form.IsDisposed)
                                 {
-                                    form.BeginInvoke((MethodInvoker)delegate { form.UpdateContent(list, hint); });
+                                    form.BeginInvoke((MethodInvoker)delegate { form.UpdateContent(list, hint, recording); });
                                 }
                             }
                             else if (type == "action")

@@ -2042,7 +2042,8 @@ try {
               isLive: false
             }
           ],
-          statusHint: "smoke"
+          statusHint: "smoke",
+          recording: true
         }) + "\n",
         "utf8"
       );
@@ -2182,6 +2183,8 @@ describe("6. lib/client.js — DSH frontend React UI, SSE sync, rollback, export
       },
       fetch: fetchImpl,
       setTimeout,
+      setInterval,
+      clearInterval,
       clearTimeout
     };
 
@@ -2364,6 +2367,69 @@ describe("6. lib/client.js — DSH frontend React UI, SSE sync, rollback, export
       unmount
     };
   }
+
+  it("drives speed recommendations, scoped terms and meeting notes through the real settings routes", async (t) => {
+    const host = await startCaptionHarness(t, { translateLiveDraft: false }, {
+      async prepareCall(config) {
+        return { config, async *stream(options) {
+          const input = options.messages[0].content[0].text;
+          yield { type: "text-delta", text: options.system.includes("meeting notes") ? "会议要点 [#1]" : "译文 " + (input.match(/\d+/)?.[0] || "") };
+          yield { type: "finish", reason: { kind: "stop" } };
+        } };
+      }
+    });
+    const ui = mountClientHarness(async (url, opts) => {
+      const res = await host.invokeApi(opts.method, url.slice("/dsh-captions/api".length), opts.body && JSON.parse(opts.body));
+      return { ok: res.status === 200, json: async () => res.data };
+    });
+    const click = async (text) => {
+      const btn = ui.findAll((n) => n.type === "button" && ui.getText(n) === text)[0];
+      assert.ok(btn && !btn.props.disabled, "Expected enabled button " + text);
+      await btn.props.onClick();
+      await ui.flush(2);
+    };
+    const input = async (key, value) => {
+      ui.findAll((n) => n.props?.["aria-label"] === key)[0].props.onChange({ target: { value } });
+      await ui.flush(2);
+    };
+    try {
+      await ui.flush();
+      const es = ui.eventSources[0];
+      es.onopen();
+      await click("场景与术语");
+      await click("科研与医学");
+      await click("套用建议参数");
+      await input("术语列表", "FTIR = 红外光谱");
+      await click("保存术语");
+      const saved = (await host.state()).settings;
+      assert.equal(saved.glossary[0].scope, "research");
+      assert.equal(saved.contextLines, 6);
+      await click("模型测速");
+      await click("开始测速");
+      es.emit("speed", (await host.state()).speed);
+      await ui.flush(2);
+      await click("采用推荐模型");
+      assert.equal((await host.state()).settings.modelMode, "manual");
+      await click("会议记录");
+      await input("会议名称", "Project call");
+      await click("开始记录");
+      host.caption("FTIR meeting");
+      await click("结束记录");
+      await click("生成会议总结");
+      es.emit("meeting", (await host.state()).meeting);
+      await ui.flush();
+      await click("[#1]");
+      const excerpt = ui.findAll((n) => n.props?.className === "dcap-reference")[0];
+      assert.match(ui.getText(excerpt), /FTIR meeting/);
+      await click("复制总结");
+      assert.equal(ui.getClipboardText(), "会议要点 [#1]");
+      await click("导出 MD");
+      assert.match(ui.downloads.at(-1).content, /Project call[\s\S]*FTIR meeting/);
+      await click("删除记录");
+      await click("确认永久删除");
+      assert.equal((await host.invokeApi("GET", "/meetings")).data.items.length, 0);
+    } finally { ui.unmount(); }
+  });
 
   it("keeps newer streamed captions during a slow state load and submits custom model IDs from an empty catalog", async () => {
     let resolveState;
