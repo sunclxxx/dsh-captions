@@ -265,7 +265,7 @@ export async function startCaptionHarness(t, settings, llm = {}) {
   });
   const host = createHostHarness(llm);
   t.after(() => host.cleanup());
-  const result = await host.invokeApi("POST", "/toggle", { enabled: true });
+  const result = await host.invokeApi("POST", "/toggle", { target: "captions", enabled: true });
   assert.equal(result.status, 200);
   return {
     ...host,

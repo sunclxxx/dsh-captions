@@ -529,6 +529,9 @@ namespace DshCaptions
         public int maxLines = 2;
         public int overlayX = -1;
         public int overlayY = -1;
+        public int meetingWidth = 388, meetingHeight = 280, meetingX = -1, meetingY = -1;
+        public int meetingFontSize = 14, meetingOpacity = 96;
+        public string meetingFontFamily = "auto", meetingTheme = "dsh", meetingDisplayMode = "bilingual-source-first";
 
         public OverlayConfig Clone()
         {
@@ -561,6 +564,15 @@ namespace DshCaptions
             if (d.TryGetValue("maxLines", out v) && TryInt(v, out iv)) maxLines = Clamp(iv, 1, 4);
             if (d.TryGetValue("overlayX", out v) && TryInt(v, out iv)) overlayX = iv;
             if (d.TryGetValue("overlayY", out v) && TryInt(v, out iv)) overlayY = iv;
+            if (d.TryGetValue("meetingWidth", out v) && TryInt(v, out iv)) meetingWidth = Clamp(iv, 320, 1200);
+            if (d.TryGetValue("meetingHeight", out v) && TryInt(v, out iv)) meetingHeight = Clamp(iv, 220, 960);
+            if (d.TryGetValue("meetingX", out v) && TryInt(v, out iv)) meetingX = Clamp(iv, -20000, 20000);
+            if (d.TryGetValue("meetingY", out v) && TryInt(v, out iv)) meetingY = Clamp(iv, -20000, 20000);
+            if (d.TryGetValue("meetingOpacity", out v) && TryInt(v, out iv)) meetingOpacity = Clamp(iv, 20, 100);
+            if (d.TryGetValue("meetingFontSize", out v) && TryInt(v, out iv)) meetingFontSize = Clamp(iv, 12, 32);
+            if (d.TryGetValue("meetingFontFamily", out v) && v is string) meetingFontFamily = (string)v;
+            if (d.TryGetValue("meetingTheme", out v) && v is string) meetingTheme = (string)v;
+            if (d.TryGetValue("meetingDisplayMode", out v) && v is string) meetingDisplayMode = (string)v;
             double dv;
             if (d.TryGetValue("secondaryFontScale", out v) && TryDouble(v, out dv))
             {
@@ -3854,7 +3866,7 @@ namespace DshCaptions
                 if (_resizeEdge != 0) next.overlayWidth = _cfg.overlayWidth;
             }
             _cfg = next;
-            if (_meeting != null) _meeting.SetTheme(_cfg.ResolveDark());
+            if (_meeting != null) _meeting.Configure(_cfg);
 
             UpdateDpiScale();
             if (prevClick != _cfg.clickThrough)
@@ -3956,9 +3968,9 @@ namespace DshCaptions
             {
                 if (_meeting == null)
                 {
+                    bool returnToBar = Visible;
                     SetPresentation(true);
-                    _meeting = new MeetingWindow();
-                    _meeting.SetTheme(_cfg.ResolveDark());
+                    _meeting = new MeetingWindow(_cfg, returnToBar);
                 }
                 _meeting.Display(items, statusHint, title, badge, startedAt);
                 if (!_meeting.Visible) _meeting.Show();
@@ -4075,6 +4087,11 @@ namespace DshCaptions
             else if (id == "center")
             {
                 CenterHorizontally(false);
+            }
+            else if (id == "meeting")
+            {
+                if (_popup != null && !_popup.IsDisposed) _popup.Close();
+                IpcOut.SendSimple("request_start_meeting");
             }
             else if (id == "settings")
             {
@@ -4365,7 +4382,19 @@ namespace DshCaptions
                 pen.EndCap = LineCap.Round;
                 pen.LineJoin = LineJoin.Round;
 
-                if (id == "font-dec" || id == "font-inc")
+                if (id == "meeting")
+                {
+                    bool dark = _cfg.ResolveDark();
+                    using (var bg = new SolidBrush(dark ? Color.FromArgb(220, 29, 70, 113) : Color.FromArgb(240, 219, 234, 254)))
+                    using (var text = new SolidBrush(dark ? Color.FromArgb(222, 240, 255) : Color.FromArgb(18, 69, 141)))
+                    using (var shape = CreateRoundedRect(r, 6f * _dpiScale))
+                    using (var tsf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                    {
+                        g.FillPath(bg, shape);
+                        g.DrawString("会议纪要", _fontBadge, text, r, tsf);
+                    }
+                }
+                else if (id == "font-dec" || id == "font-inc")
                 {
                     using (var tf = new Font("Segoe UI", r.Height * 0.44f, FontStyle.Bold, GraphicsUnit.Pixel))
                     using (var tsf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
@@ -4713,8 +4742,9 @@ namespace DshCaptions
                 _toolbarBtns.Clear();
                 if (showToolbar)
                 {
-                    string[] ids = { "font-dec", "font-inc", "mode", "translate", "center", "settings", "lock", "close" };
+                    string[] ids = { "meeting", "font-dec", "font-inc", "mode", "translate", "center", "settings", "lock", "close" };
                     string[] tips = {
+                        "开始会议记录 · 隐藏字幕栏",
                         _cfg.fontSize <= 13 ? "已达最小字号 (13px)" : ("缩小字号 (" + _cfg.fontSize + "px)"),
                         _cfg.fontSize >= 42 ? "已达最大字号 (42px)" : ("增大字号 (" + _cfg.fontSize + "px)"),
                         "切换排版 · " + GetDisplayModeShortName(),
@@ -4722,19 +4752,20 @@ namespace DshCaptions
                         "水平居中",
                         "快捷设置（模型 / 思考 / 外观）",
                         "锁定悬浮窗（鼠标穿透）",
-                        "关闭实时字幕"
+                        "关闭字幕栏 · 保留后台设置"
                     };
                     float rightEdge = cardX + cardW - 12f * _dpiScale;
                     float by = cardY + 8f * _dpiScale;
                     for (int k = ids.Length - 1; k >= 0; k--)
                     {
-                        float bx = rightEdge - btnSz;
+                        float buttonWidth = ids[k] == "meeting" ? 66f * _dpiScale : btnSz;
+                        float bx = rightEdge - buttonWidth;
                         bool isDisabled = (ids[k] == "font-dec" && _cfg.fontSize <= 13) || (ids[k] == "font-inc" && _cfg.fontSize >= 42);
                         _toolbarBtns.Add(new ToolbarBtn
                         {
                             id = ids[k],
                             tooltip = tips[k],
-                            rect = new RectangleF(bx, by, btnSz, btnSz),
+                            rect = new RectangleF(bx, by, buttonWidth, btnSz),
                             active = (ids[k] == "translate" && _cfg.translationEnabled) || (ids[k] == "settings" && popupOpen),
                             danger = ids[k] == "close",
                             disabled = isDisabled
@@ -4853,8 +4884,8 @@ namespace DshCaptions
                         using (var lb = new SolidBrush(mutedFg))
                         {
                             float labelX = lx + dotSz + 6f * _dpiScale;
-                            float toolsLeft = cardX + cardW - 12f * _dpiScale - (_toolbarBtns.Count * (btnSz + btnGap));
-                            float maxLabelW = Math.Max(40f, toolsLeft - labelX - 6f * _dpiScale);
+                            float toolsLeft = _toolbarBtns[_toolbarBtns.Count - 1].rect.Left;
+                            float maxLabelW = Math.Max(0f, toolsLeft - labelX - 6f * _dpiScale);
                             g.DrawString(leftLabel, _fontBadge, lb, new RectangleF(labelX, cardY + 8f * _dpiScale, maxLabelW, btnSz), lsf);
                         }
 
@@ -5124,6 +5155,7 @@ namespace DshCaptions
             var stdinThread = new Thread(delegate()
             {
                 bool inMeeting = meetingOnly;
+                bool awaitingMeeting = meetingOnly;
                 bool hideSystem = true;
                 var ser = new JavaScriptSerializer();
                 ser.MaxJsonLength = 4 * 1024 * 1024;
@@ -5198,7 +5230,8 @@ namespace DshCaptions
                                 string hint = msg.TryGetValue("statusHint", out statusObj) && statusObj is string ? (string)statusObj : null;
                                 object recordingObj;
                                 bool recording = msg.TryGetValue("recording", out recordingObj) && recordingObj is bool && (bool)recordingObj;
-                                if (meetingOnly && !recording) continue;
+                                if (awaitingMeeting && !recording) continue;
+                                awaitingMeeting = false;
                                 if (inMeeting != recording)
                                 {
                                     inMeeting = recording;

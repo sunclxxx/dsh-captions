@@ -5,7 +5,7 @@ import os from "node:os";
 import { test, after } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { createHostHarness, startCaptionHarness, createMockLlm } from "./host-harness.mjs";
-import { DEFAULT_SETTINGS, getRuntimeDir, loadSettings, SUPPORTED_LANGUAGES } from "../lib/defaults.js";
+import { DEFAULT_SETTINGS, getRuntimeDir, loadSettings, saveSettings, sanitizeSettings, SUPPORTED_LANGUAGES } from "../lib/defaults.js";
 import { buildSubtitlePrompts, discoverDshModels } from "../lib/translator.js";
 import { matchingTerms, replaceTerms, continuationPlan, stableRevision } from "../lib/scenes.js";
 import { SpeedTest, rankModels } from "../lib/benchmarks.js";
@@ -162,6 +162,118 @@ test("speed HTTP jobs can be cancelled even if an adapter never completes", asyn
   stream.close();
 });
 
+test("the desktop switch controls standby, and the caption close button keeps detection alive", async t => {
+  saveSettings({ ...DEFAULT_SETTINGS, enabled: true, translationEnabled: false, speakerRecognition: false });
+  let watcher, bar, starts = 0, stops = 0;
+  const launched = [];
+  t.mock.method(MeetingWatcher.prototype, "start", async function () {
+    watcher = this;
+    starts++;
+    this.status = "ready";
+    this.onChange();
+  });
+  t.mock.method(MeetingWatcher.prototype, "stop", async function () {
+    stops++;
+    this.status = "off";
+    this.onChange();
+  });
+  t.mock.method(NativeOverlayController.prototype, "start", async function (settings, options) {
+    launched.push(options?.meetingOnly ? "meeting" : "captions");
+    bar = this;
+    this.child = { exitCode: null };
+    this.emit("ready");
+  });
+  t.mock.method(NativeOverlayController.prototype, "stop", async function () { this.child = null; });
+  const host = createHostHarness();
+  t.after(() => host.cleanup());
+  const state = async () => (await host.invokeApi("GET", "/state")).data.status;
+  const toggle = async body => host.invokeApi("POST", "/toggle", body);
+  assert.equal((await state()).mode, "background");
+  assert.equal((await state()).monitoring, true);
+  assert.equal(loadSettings().enabled, false);
+  assert.equal((await toggle({ enabled: false })).data.status.running, false);
+  watcher.accept();
+  await tick();
+  assert.equal((await state()).mode, "off");
+  const on = (await toggle({ enabled: true })).data.status;
+  assert.equal(on.running, true);
+  assert.equal(on.captionsVisible, false);
+  assert.deepEqual(launched, []);
+  assert.equal((await toggle({ target: "bad", enabled: true })).status, 400);
+  watcher.onAction("show");
+  await tick();
+  assert.ok((await state()).captionsVisible);
+  assert.equal(JSON.parse(watcher.config).captions, true);
+  bar._handleMessage({ type: "request_stop" });
+  await tick();
+  assert.equal((await state()).mode, "background");
+  assert.equal((await state()).monitoring, true);
+  assert.equal((await state()).running, true);
+  assert.equal(JSON.parse(watcher.config).captions, false);
+  assert.equal(starts, 2);
+  assert.equal(stops, 1);
+  watcher.onAction("monitor_off");
+  watcher.accept();
+  await tick();
+  assert.equal((await state()).monitoring, false);
+  assert.equal((await state()).mode, "background");
+  assert.deepEqual(launched, ["captions"]);
+  watcher.onAction("monitor_on");
+  watcher.accept();
+  await tick();
+  assert.equal((await state()).mode, "meeting");
+  assert.equal(JSON.parse(watcher.config).active, true);
+  assert.equal((await toggle({ enabled: false })).status, 409);
+  assert.equal((await toggle({ target: "captions", enabled: false })).status, 409);
+  bar._handleMessage({ type: "request_meeting_to_captions" });
+  await tick();
+  assert.equal((await state()).mode, "captions");
+  assert.equal(loadSettings().enabled, true);
+  bar._handleMessage({ type: "request_start_meeting" });
+  await tick();
+  assert.equal((await state()).mode, "meeting");
+  assert.equal((await state()).captionsVisible, false);
+  bar._handleMessage({ type: "request_meeting_to_background" });
+  await tick();
+  assert.equal((await state()).mode, "background");
+  assert.equal(loadSettings().enabled, false);
+  assert.deepEqual(launched, ["captions", "meeting"], "in-place switches keep a single transcription bridge");
+  watcher.onAction("start_meeting");
+  await tick();
+  assert.equal((await state()).mode, "meeting");
+  watcher.onAction("end_meeting");
+  await tick();
+  assert.equal((await state()).mode, "background");
+  watcher.onAction("quit");
+  await tick();
+  assert.equal((await state()).mode, "off");
+  assert.equal(loadSettings().backgroundEnabled, false);
+  saveSettings(DEFAULT_SETTINGS);
+});
+
+test("meeting style and geometry are validated, saved and independent from ordinary captions", async t => {
+  const extremes = sanitizeSettings({ meetingWidth: 10, meetingHeight: 3000, meetingFontSize: 99, meetingOpacity: -5,
+    meetingFontFamily: "invalid", meetingDisplayMode: "bad", meetingTheme: "bad" });
+  assert.deepEqual([extremes.meetingWidth, extremes.meetingHeight, extremes.meetingFontSize, extremes.meetingOpacity],
+    [320, 960, 32, 20]);
+  assert.equal(extremes.meetingFontFamily, "auto");
+  assert.equal(extremes.meetingDisplayMode, "bilingual-source-first");
+  assert.equal(extremes.meetingTheme, "dsh");
+  const host = await startCaptionHarness(t, { translationEnabled: false, opacity: 73, fontSize: 24, overlayWidth: 700 });
+  const fields = { meetingWidth: 539, meetingHeight: 461, meetingOpacity: 62, meetingFontSize: 17,
+    meetingX: -541, meetingY: 91, meetingFontFamily: "yahei", meetingTheme: "light", meetingDisplayMode: "source-only" };
+  host.patch(fields);
+  const live = (await host.state()).settings, disk = loadSettings();
+  for (const [k, v] of Object.entries(fields)) {
+    assert.equal(live[k], v);
+    assert.equal(disk[k], v);
+  }
+  assert.deepEqual([disk.fontSize, disk.opacity, disk.overlayWidth, disk.overlayX], [24, 73, 700, -1]);
+  await host.invokeApi("POST", "/settings", { fontSize: 30, opacity: 87, overlayWidth: 590 });
+  assert.equal(loadSettings().meetingOpacity, 62);
+  assert.equal(loadSettings().meetingFontSize, 17);
+});
+
 test("speaker attribution requires overlapping evidence and ignores ambiguous hand-offs and stale audio", () => {
   const voices = new SpeakerTimeline();
   assert.equal(voices.add({ start: 100, end: 2300, number: 0 }), false);
@@ -194,7 +306,10 @@ test("standalone meeting hides captions throughout, labels late speakers and sup
   const { data: { id } } = await post({ action: "start", title: "Solo" });
   assert.ok(id);
   assert.equal((await post({ action: "start" })).status, 409);
-  assert.equal((await host.invokeApi("GET", "/state")).data.status.running, false);
+  const { status } = (await host.invokeApi("GET", "/state")).data;
+  assert.equal(status.running, true);
+  assert.equal(status.captionsVisible, false);
+  assert.equal(status.mode, "meeting");
   assert.equal(loadSettings().enabled, false);
   const now = Date.now();
   overlay.emit("raw_caption", { text: "Our budget has changed.", ts: now });

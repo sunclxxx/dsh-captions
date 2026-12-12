@@ -8,6 +8,12 @@ $type = $asm.GetType('DshCaptions.CaptionOverlayForm', $true)
 $private = [Reflection.BindingFlags]'Instance,NonPublic'
 function Get-OverlayField([string]$field) { $type.GetField($field,$private).GetValue($form) }
 function Assert-WindowCondition([bool]$ok, [string]$detail) { if (!$ok) { throw $detail } }
+function Invoke-PanelClick($panel, [string]$property) {
+    $rect = $panel.GetType().GetProperty($property,$private).GetValue($panel)
+    $e = [Windows.Forms.MouseEventArgs]::new([Windows.Forms.MouseButtons]::Left,1,$rect.Left+8,$rect.Top+8,0)
+    $panel.GetType().GetMethod('OnMouseDown',$private).Invoke($panel,@($e))
+    $panel.GetType().GetMethod('OnMouseUp',$private).Invoke($panel,@($e))
+}
 $render = $type.GetMethod('RenderLayered')
 $watch = $asm.GetType('DshCaptions.MeetingWatch', $true)
 $detect = $watch.GetMethod('LooksLikeMeeting',[Reflection.BindingFlags]'Static,NonPublic')
@@ -58,6 +64,37 @@ try {
     $gap = $area.Right - $bounds.Right
     Assert-WindowCondition (!$form.Visible -and $panel.Visible) 'Both overlays visible'
     Assert-WindowCondition ($gap -ge 24 -and $gap -eq $bounds.Top - $area.Top) 'Incorrect top-right inset'
+    $resize = $panel.GetType().GetMethod('ResizeFrom', $private)
+    $expanded = $resize.Invoke($panel, @($bounds,[Windows.Forms.AnchorStyles]'Left,Bottom',-48,40,$area))
+    Assert-WindowCondition ($expanded.Width -eq $bounds.Width + 48 -and $expanded.Height -eq $bounds.Height + 40 -and
+        $expanded.Right -eq $bounds.Right -and $expanded.Top -eq $bounds.Top) 'Corner resize lost opposite anchor'
+    $tiny = $resize.Invoke($panel, @($bounds,[Windows.Forms.AnchorStyles]'Right,Top',-3000,3000,$area))
+    Assert-WindowCondition ($tiny.Width -ge 320 -and $tiny.Height -ge 220 -and $tiny.Bottom -eq $bounds.Bottom) 'Resize minimum'
+    Invoke-PanelClick $panel 'StyleButton'
+    [Windows.Forms.Application]::DoEvents()
+    $editor = $panel.GetType().GetField('_editor',$private).GetValue($panel)
+    Assert-WindowCondition ($null -ne $editor -and $editor.Visible -and $editor.Controls['meetingOpacity'].Maximum -eq 100) 'Editor failed to open'
+    $style = $config.Clone()
+    $style.meetingWidth = 454
+    $style.meetingHeight = 340
+    $style.meetingOpacity = 71
+    $style.meetingFontSize = 18
+    $style.meetingFontFamily = 'yahei'
+    $style.meetingDisplayMode = 'bilingual-trans-first'
+    $style.meetingTheme = 'light'
+    $form.UpdateConfig($style)
+    Assert-WindowCondition ($panel.Width -gt $bounds.Width -and $panel.Height -gt $bounds.Height) 'Size setting ignored'
+    Assert-WindowCondition ($panel.Right -eq $bounds.Right -and $panel.Top -eq $bounds.Top) 'Default inset moved on size change'
+    Assert-WindowCondition ([Math]::Abs($panel.Opacity - 0.71) -lt 0.01) 'Opacity setting ignored'
+    Assert-WindowCondition ($editor.Controls['meetingFontSize'].Value -eq 18 -and $editor.Controls['meetingFontFamily'].SelectedItem.Value -eq 'yahei') 'Editor not synchronized'
+    $slider = $editor.Controls['meetingFontSize']
+    $key = [Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::Right)
+    $slider.GetType().GetMethod('OnKeyDown',$private).Invoke($slider,@($key))
+    Assert-WindowCondition ($slider.Value -eq 19) 'Keyboard slider adjustment failed'
+    $editor.Close()
+    $form.UpdateConfig($config)
+    Assert-WindowCondition ($panel.Bounds -eq $bounds) 'Panel did not return to preset'
+    Invoke-PanelClick $panel 'AlternateButton'
     $panel.Left -= 19
     $bounds = $panel.Bounds
     foreach ($i in 1..120) {
@@ -78,6 +115,12 @@ try {
     foreach ($i in 1..20) {
         $hover.SetValue($form,($i % 2 -eq 1))
         $render.Invoke($form,@($false))
+        if ($i -eq 1) {
+            $buttons = Get-OverlayField '_toolbarBtns'
+            $meetingButton = $buttons | Where-Object id -eq 'meeting'
+            Assert-WindowCondition ($null -ne $meetingButton -and $meetingButton.rect.Width -gt 50) 'No meeting shortcut'
+            $type.GetMethod('HandleButtonClick',$private).Invoke($form,@('meeting'))
+        }
         Assert-WindowCondition ($form.Bounds -eq $initial) 'Hover moved the caption window'
         Assert-WindowCondition ([object]::ReferenceEquals($surface,(Get-OverlayField '_surface'))) 'Reallocated same-size bitmap'
     }
@@ -105,6 +148,7 @@ try {
     Assert-WindowCondition ((Get-OverlayField '_unlockPill').Visible) 'Missing unlock control'
     $form.UpdateContent($items, '', $true, 'Another meeting', '', 0)
     Assert-WindowCondition ($null -eq (Get-OverlayField '_unlockPill')) 'Unlock control remained over the meeting'
+    Invoke-PanelClick (Get-OverlayField '_meeting') 'AlternateButton'
     $form.UpdateContent($items, '', $false, '', '', 0)
     Assert-WindowCondition ((Get-OverlayField '_unlockPill').Visible) 'Unlock control did not return'
     Write-Output "Inset $gap. Meeting $bounds. Normal $initial. Expanded $large."

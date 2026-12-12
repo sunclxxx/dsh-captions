@@ -1105,7 +1105,7 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
     try {
       const reads = [host.invokeApi("GET", "/state"), host.invokeApi("GET", "/models")];
       const changed = host.emitHostEvent("llm/models-updated", "p");
-      const toggle = await host.invokeApi("POST", "/toggle", { enabled: true });
+      const toggle = await host.invokeApi("POST", "/toggle", { target: "captions", enabled: true });
       assert.equal(toggle.data.status.running, true);
       overlay.emit("raw_caption", { text: "Caption before provider is ready", ts: Date.now() });
       assert.equal(host.openSseClient().events[0].data.live.sourceText, "Caption before provider is ready");
@@ -1186,7 +1186,7 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
       }
     }; } });
     try {
-      await host.invokeApi("POST", "/toggle", { enabled: true });
+      await host.invokeApi("POST", "/toggle", { target: "captions", enabled: true });
       const emit = (text) => overlay.emit("raw_caption", { text, ts: Date.now() });
       const state = async () => (await host.invokeApi("GET", "/state")).data;
       emit("Original live words");
@@ -1198,7 +1198,7 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
       await host.invokeApi("POST", "/action", { action: "clear-history" });
       emit("Revised utterance. Brand new words");
       assert.equal((await state()).live.sourceText, "Brand new words");
-      await host.invokeApi("POST", "/toggle", { enabled: false });
+      await host.invokeApi("POST", "/toggle", { target: "captions", enabled: false });
       emit("Late IPC frame");
       const stopped = await state();
       assert.equal(stopped.live, null);
@@ -1436,7 +1436,7 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
       const sse = host.openSseClient();
 
       // Start via POST /toggle
-      const toggleOn = await host.invokeApi("POST", "/toggle", { enabled: true });
+      const toggleOn = await host.invokeApi("POST", "/toggle", { target: "captions", enabled: true });
       assert.equal(toggleOn.status, 200);
       assert.equal(toggleOn.data.status.running, true);
       assert.ok(activeOverlay);
@@ -1498,11 +1498,11 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
       await new Promise((r) => setTimeout(r, 25));
       assert.equal(callLog.length, 4);
       const fourthSignal = callLog[3].options.signal;
-      await host.invokeApi("POST", "/toggle", { enabled: false });
+      await host.invokeApi("POST", "/toggle", { target: "captions", enabled: false });
       assert.equal(fourthSignal.aborted, true, "stop must abort in-flight committed translation");
 
       // Test disposer awaits overlay.stop()
-      await host.invokeApi("POST", "/toggle", { enabled: true });
+      await host.invokeApi("POST", "/toggle", { target: "captions", enabled: true });
       const stopsBefore = stopAwaitCount;
       await host.cleanup();
       assert.equal(stopAwaitCount, stopsBefore + 1);
@@ -1563,7 +1563,7 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
     });
 
     try {
-      await host.invokeApi("POST", "/toggle", { enabled: true });
+      await host.invokeApi("POST", "/toggle", { target: "captions", enabled: true });
       // Emit 52 sentences at once: entry #1 starts translating and blocks; entry #2 gets evicted when #52 arrives
       const lines = Array.from({ length: 52 }, (_, i) => `Sentence number ${String(i + 1).padStart(2, "0")} is ready.`).join(" ");
       activeOverlay.emit("raw_caption", { text: `${lines} Trailing`, ts: 5000 });
@@ -1804,7 +1804,7 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
       assert.equal(sseErr.events.length, countBeforeErr);
 
       // Challenger Bug 2: disposing during in-flight setRunningState(true) stops the overlay cleanly
-      const togglePromise = host.invokeApi("POST", "/toggle", { enabled: true });
+      const togglePromise = host.invokeApi("POST", "/toggle", { target: "captions", enabled: true });
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(startCalled, 1);
       const cleanupPromise = host.cleanup();
@@ -1857,7 +1857,7 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
 
     try {
       const sse = host.openSseClient();
-      await host.invokeApi("POST", "/toggle", { enabled: true });
+      await host.invokeApi("POST", "/toggle", { target: "captions", enabled: true });
       const beforeDraft = sse.events.length;
       activeOverlay.emit("raw_caption", { text: "Hello live draft words", ts: Date.now() });
       await new Promise((r) => setTimeout(r, 150));
@@ -1920,6 +1920,10 @@ try {
       "-STA", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")
     ], { windowsHide: true, timeout: 15000, env: { ...process.env, DSH_CAPTIONS_TEST_EXE: exePath } });
     assert.match(stdout, /Inset \d+\. Meeting/);
+    assert.match(stdout, /request_start_meeting/);
+    assert.match(stdout, /request_meeting_to_background/);
+    assert.match(stdout, /request_meeting_to_captions/);
+    assert.match(stdout, /"meetingFontSize":19/);
   });
 
   it("runs the prompt monitor and hidden meeting host independently, closing both on pipe EOF", {
@@ -1940,7 +1944,7 @@ try {
         child.once("exit", code => { clearTimeout(timeout); resolve({ code, buf }); });
         child.once("error", reject);
       });
-      if (arg === "--watch-meetings") child.stdin.write("active\n");
+      if (arg === "--watch-meetings") child.stdin.write(JSON.stringify({ active: false, captions: false, monitor: false, notice: "Test" }) + "\n");
       else {
         for (const msg of [
           { type: "config", settings: DEFAULT_SETTINGS },
@@ -1951,6 +1955,81 @@ try {
       const { code, buf } = await result;
       assert.equal(JSON.parse(buf.split("\n")[0]).type, ready);
       assert.equal(code, 0);
+    }
+  });
+
+  it("maintains a real standby tray without opening the audio bridge and restarts it after an unexpected exit", {
+    skip: !HAS_WINDOWS_CSC && "Requires Windows with 64-bit .NET csc.exe", timeout: 18000
+  }, async () => {
+    const { MeetingWatcher } = await import("../lib/meeting-runtime.js");
+    const watch = new MeetingWatcher(() => assert.fail("unexpected recording request"), () => {});
+    const previous = process.env.DSH_CAPTIONS_DISABLE_WATCH;
+    const until = async expected => {
+      for (let i = 0; i < 110 && watch.status !== expected; i++) await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(watch.status, expected);
+    };
+    try {
+      delete process.env.DSH_CAPTIONS_DISABLE_WATCH;
+      watch.update(false, { ...DEFAULT_SETTINGS, meetingPrompts: false });
+      await watch.start();
+      await until("ready");
+      assert.deepEqual(watch.child.spawnargs.slice(1), ["--watch-meetings"]);
+      const first = watch.child;
+      first.stdin.end();
+      await until("unavailable");
+      await until("ready");
+      assert.notEqual(watch.child.pid, first.pid);
+      assert.equal(JSON.parse(watch.config).monitor, false);
+    } finally {
+      await watch.stop();
+      process.env.DSH_CAPTIONS_DISABLE_WATCH = previous;
+    }
+    assert.equal(watch.status, "off");
+    assert.equal(watch.child, null);
+  });
+
+  it("keeps a real tray in standby across host rebuilds and respects an explicit shutdown on next boot", {
+    skip: !HAS_WINDOWS_CSC && "Requires Windows with 64-bit .NET csc.exe", timeout: 30000
+  }, async () => {
+    const previous = loadSettings();
+    const previousFlag = process.env.DSH_CAPTIONS_DISABLE_WATCH;
+    let host;
+    const state = async () => (await host.invokeApi("GET", "/state")).data;
+    const expectReady = async () => {
+      for (let i = 0; i < 120; i++) {
+        const { meeting, status } = await state();
+        if (meeting.watchStatus === "ready") {
+          assert.equal(status.mode, "background");
+          assert.equal(status.running, true);
+          assert.equal(status.captionsVisible, false);
+          assert.equal(status.monitoring, false);
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.fail("Standby tray did not become ready");
+    };
+    try {
+      saveSettings({ ...DEFAULT_SETTINGS, meetingPrompts: false });
+      delete process.env.DSH_CAPTIONS_DISABLE_WATCH;
+      host = createHostHarness();
+      await expectReady();
+      const rebuilt = await host.invokeApi("POST", "/action", { action: "rebuild-overlay" });
+      assert.equal(rebuilt.status, 200);
+      assert.equal(rebuilt.data.built.rebuilt, true);
+      assert.equal(rebuilt.data.status.mode, "background");
+      await expectReady();
+      const off = await host.invokeApi("POST", "/toggle", { enabled: false });
+      assert.equal(off.data.status.mode, "off");
+      await host.cleanup();
+      host = createHostHarness();
+      assert.equal((await state()).status.mode, "off");
+      await host.invokeApi("POST", "/toggle", { enabled: true });
+      await expectReady();
+    } finally {
+      await host?.cleanup();
+      process.env.DSH_CAPTIONS_DISABLE_WATCH = previousFlag;
+      saveSettings(previous);
     }
   });
 
@@ -2478,6 +2557,16 @@ describe("6. lib/client.js — DSH frontend React UI, SSE sync, rollback, export
       await click("采用推荐模型");
       assert.equal((await host.state()).settings.modelMode, "manual");
       await click("会议记录");
+      assert.ok(ui.findAll(n => n.props?.["aria-label"] === "腾讯会议入会提醒").length);
+      await input("会议正文字号", "19");
+      await input("会议窗不透明度", "72");
+      await input("会议主题", "light");
+      await new Promise(resolve => setTimeout(resolve, 350));
+      await ui.flush(2);
+      const appearance = (await host.state()).settings;
+      assert.equal(appearance.meetingFontSize, 19);
+      assert.equal(appearance.meetingOpacity, 72);
+      assert.equal(appearance.meetingTheme, "light");
       await input("会议名称", "Project call");
       await click("开始记录");
       host.caption("FTIR meeting");
@@ -2495,6 +2584,24 @@ describe("6. lib/client.js — DSH frontend React UI, SSE sync, rollback, export
       await click("删除记录");
       await click("确认永久删除");
       assert.equal((await host.invokeApi("GET", "/meetings")).data.items.length, 0);
+    } finally { ui.unmount(); }
+  });
+
+  it("explains an old running host and hides controls that need the new backend", async () => {
+    const settings = { ...DEFAULT_SETTINGS };
+    delete settings.backgroundEnabled;
+    const initial = {
+      ok: true, settings, languages: [], catalog: { providers: [], flatModels: [] },
+      status: { running: false }, runtime: { liveCaptionsInstalled: true }, history: [], live: null
+    };
+    const ui = mountClientHarness(async () => ({ ok: true, json: async () => initial }));
+    try {
+      await ui.flush();
+      const text = ui.getText(ui.getTree());
+      assert.match(text, /后台仍在使用旧版.*重启服务/);
+      assert.doesNotMatch(text, /后台待命已关闭/);
+      assert.equal(ui.findAll(n => n.props?.["aria-label"] === "后台待命").length, 0);
+      assert.equal(ui.findAll(n => n.type === "button" && ui.getText(n) === "重编悬浮窗")[0].props.disabled, true);
     } finally { ui.unmount(); }
   });
 
