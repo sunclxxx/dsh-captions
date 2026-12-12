@@ -4,6 +4,8 @@ import { DEFAULT_SETTINGS, saveSettings } from "../lib/defaults.js";
 import { NativeOverlayController } from "../lib/runtime-builder.js";
 import { apply } from "../lib/index.js";
 
+process.env.DSH_CAPTIONS_DISABLE_WATCH = "1";
+
 export function createMockLlm(overrides = {}) {
   const recordedCalls = [];
   const resolveSignals = [];

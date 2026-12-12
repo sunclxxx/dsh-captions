@@ -13,6 +13,7 @@ import vm from "node:vm";
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-captions-test-"));
 process.env.DSH_HOME = tmpHome;
+process.env.DSH_CAPTIONS_DISABLE_WATCH = "1";
 
 const {
   DEFAULT_SETTINGS,
@@ -1910,6 +1911,66 @@ try {
     ], { windowsHide: true, timeout: 15000, env: { ...process.env, DSH_CAPTIONS_TEST_EXE: exePath } });
   });
 
+  it("checks meeting prompt debounce, panel bounds, hover stability, frame reuse and bottom anchor", {
+    skip: !HAS_WINDOWS_CSC && "Requires Windows with 64-bit .NET csc.exe"
+  }, async () => {
+    const { exePath } = await ensureOverlayExecutable();
+    const script = fs.readFileSync(new URL("./window-smoke.ps1", import.meta.url), "utf8");
+    const { stdout } = await promisify(execFile)("powershell.exe", [
+      "-STA", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")
+    ], { windowsHide: true, timeout: 15000, env: { ...process.env, DSH_CAPTIONS_TEST_EXE: exePath } });
+    assert.match(stdout, /Inset \d+\. Meeting/);
+  });
+
+  it("runs the prompt monitor and hidden meeting host independently, closing both on pipe EOF", {
+    skip: !HAS_WINDOWS_CSC && "Requires Windows with 64-bit .NET csc.exe"
+  }, async t => {
+    const { exePath } = await ensureOverlayExecutable();
+    for (const [arg, ready] of [["--watch-meetings", "watch_ready"], ["--meeting-only", "ready"]]) {
+      const child = spawn(exePath, [arg, "--no-bridge", "--defer-show"], { windowsHide: true });
+      t.after(() => { if (child.exitCode === null) child.kill(); });
+      const result = new Promise((resolve, reject) => {
+        let buf = "";
+        const timeout = setTimeout(() => { child.kill(); reject(new Error("IPC timeout " + arg)); }, 7000);
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", chunk => {
+          buf += chunk;
+          if (buf.includes("\n")) child.stdin.end();
+        });
+        child.once("exit", code => { clearTimeout(timeout); resolve({ code, buf }); });
+        child.once("error", reject);
+      });
+      if (arg === "--watch-meetings") child.stdin.write("active\n");
+      else {
+        for (const msg of [
+          { type: "config", settings: DEFAULT_SETTINGS },
+          { type: "render", recording: false, items: [] },
+          { type: "render", recording: true, title: "Test", startedAt: Date.now(), items: [{ speaker: "A", sourceText: "Test" }] }
+        ]) child.stdin.write(JSON.stringify(msg) + "\n");
+      }
+      const { code, buf } = await result;
+      assert.equal(JSON.parse(buf.split("\n")[0]).type, ready);
+      assert.equal(code, 0);
+    }
+  });
+
+  it("drops duplicate frames per process and excludes prompt and glossary from native config", () => {
+    const controller = new NativeOverlayController();
+    const lines = [];
+    const fake = () => ({ exitCode: null, stdin: { writable: true, write: data => lines.push(JSON.parse(data)) } });
+    controller.child = fake();
+    for (let n = 0; n < 100; n++) {
+      controller.sendConfig({ ...DEFAULT_SETTINGS, customPrompt: "private", glossary: [{ source: "test" }] });
+      controller.sendRender([{ sourceText: "A" }]);
+    }
+    assert.equal(lines.length, 2);
+    assert.ok(!("glossary" in lines[0].settings) && !("customPrompt" in lines[0].settings));
+    controller.sendRender([{ sourceText: "A" }], "", true, { title: "M" });
+    controller.child = fake();
+    controller.sendRender([{ sourceText: "A" }], "", true, { title: "M" });
+    assert.equal(lines.length, 4);
+  });
+
   it("computes source fingerprint & runtime status accurately", () => {
     const fp = getSourceFingerprint();
     assert.match(fp, /^[a-f0-9]{16}$/);
@@ -2229,6 +2290,12 @@ describe("6. lib/client.js — DSH frontend React UI, SSE sync, rollback, export
 
     const fakeReact = {
       createElement,
+      memo: component => component,
+      useMemo(factory, deps) {
+        const idx = hookIdx++;
+        if (!hooks[idx] || !depsEqual(hooks[idx].deps, deps)) hooks[idx] = { value: factory(), deps };
+        return hooks[idx].value;
+      },
       useState(init) {
         const idx = hookIdx++;
         if (!(idx in hooks)) {

@@ -10,6 +10,8 @@ import { buildSubtitlePrompts, discoverDshModels } from "../lib/translator.js";
 import { matchingTerms, replaceTerms, continuationPlan, stableRevision } from "../lib/scenes.js";
 import { SpeedTest, rankModels } from "../lib/benchmarks.js";
 import { MeetingBook } from "../lib/meetings.js";
+import { SpeakerTimeline, SpeakerSession, MeetingWatcher } from "../lib/meeting-runtime.js";
+import { NativeOverlayController } from "../lib/runtime-builder.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-captions-features-"));
 process.env.DSH_HOME = home;
@@ -160,8 +162,95 @@ test("speed HTTP jobs can be cancelled even if an adapter never completes", asyn
   stream.close();
 });
 
+test("speaker attribution requires overlapping evidence and ignores ambiguous hand-offs and stale audio", () => {
+  const voices = new SpeakerTimeline();
+  assert.equal(voices.add({ start: 100, end: 2300, number: 0 }), false);
+  assert.equal(voices.add({ start: 100, end: 2300, number: 1 }), true);
+  assert.equal(voices.identify(1000, 2300), 1);
+  assert.equal(voices.identify(7000, 9200), undefined);
+  voices.add({ start: 2300, end: 4400, number: 2 });
+  assert.equal(voices.identify(2300, 3700), undefined);
+  assert.equal(voices.identify(3800, 4800), 2);
+  voices.add({ start: 60000, end: 62000, number: 3 });
+  assert.equal(voices.identify(1000, 2300), undefined);
+});
+
+test("standalone meeting hides captions throughout, labels late speakers and supports renaming in all exports", async t => {
+  let overlay, speaker;
+  const frames = [];
+  t.mock.method(NativeOverlayController.prototype, "start", async function (settings, options) {
+    assert.deepEqual(options, { meetingOnly: true });
+    overlay = this;
+    this.child = { exitCode: null };
+    this.emit("ready");
+  });
+  t.mock.method(NativeOverlayController.prototype, "sendRender", (...args) => frames.push(args));
+  t.mock.method(NativeOverlayController.prototype, "stop", async function () { this.child = null; });
+  t.mock.method(SpeakerSession.prototype, "start", function () { speaker = this; });
+  const host = createHostHarness();
+  t.after(() => host.cleanup());
+  const post = body => host.invokeApi("POST", "/meetings", body);
+  await host.invokeApi("POST", "/settings", { translationEnabled: false, speakerRecognition: true, enabled: false });
+  const { data: { id } } = await post({ action: "start", title: "Solo" });
+  assert.ok(id);
+  assert.equal((await post({ action: "start" })).status, 409);
+  assert.equal((await host.invokeApi("GET", "/state")).data.status.running, false);
+  assert.equal(loadSettings().enabled, false);
+  const now = Date.now();
+  overlay.emit("raw_caption", { text: "Our budget has changed.", ts: now });
+  overlay.emit("raw_caption", { text: "Our budget has changed. Next topic", ts: now + 900 });
+  const event = { start: now - 1400, end: now + 400, number: 2 };
+  speaker.timeline.add(event);
+  speaker.onObservation(event);
+  await wait(110);
+  assert.ok(frames.at(-1)[0].some(line => line.speaker === "说话人 2"));
+  overlay._handleMessage({ type: "request_end_meeting" });
+  await tick();
+  assert.equal(overlay.isRunning, false);
+  assert.ok(frames.length > 1 && frames.every(([, , recording, meta]) => recording && meta.title === "Solo"));
+  assert.equal((await post({ action: "rename-speaker", id, number: 4, name: "No such speaker" })).status, 400);
+  assert.equal((await post({ action: "rename-speaker", id, number: 2, name: "Lin" })).status, 200);
+  for (const ext of ["md", "txt", "srt"]) {
+    const result = await host.invokeApi("GET", "/meetings?id=" + id + "&format=" + ext);
+    assert.match(result.data.content, /【Lin】Our budget/);
+  }
+  assert.equal((await post({ action: "rename-speaker", id, number: 2, name: "" })).status, 200);
+  const detail = (await host.invokeApi("GET", "/meetings?id=" + id)).data.detail;
+  assert.equal(detail.entries[0].speaker, "说话人 2");
+});
+
+test("a meeting over regular captions has separate frames, restores the overlay and ignores disabled prompts", async t => {
+  let watcher;
+  const frames = [];
+  t.mock.method(MeetingWatcher.prototype, "start", async function () { watcher = this; });
+  t.mock.method(NativeOverlayController.prototype, "sendRender", (...args) => frames.push(args));
+  const host = await startCaptionHarness(t, { translationEnabled: false, meetingPrompts: true });
+  host.caption("Previous session.");
+  watcher.accept();
+  await tick();
+  const active = (await host.state()).meeting.active;
+  assert.equal(active.title, "腾讯会议");
+  assert.equal(frames.at(-1)[2], true);
+  assert.deepEqual(frames.at(-1)[0], []);
+  host.caption("Private meeting topic");
+  assert.equal((await host.state()).live, null);
+  await host.invokeApi("POST", "/action", { action: "clear-history" });
+  await host.invokeApi("POST", "/meetings", { action: "stop", id: active.id });
+  const detail = (await host.invokeApi("GET", "/meetings?id=" + active.id)).data.detail;
+  assert.equal(detail.entries.at(-1).sourceText, "Private meeting topic");
+  assert.ok((await host.state()).status.running);
+  assert.equal(frames.at(-1)[2], false);
+  assert.deepEqual(frames.at(-1)[0], []);
+  await host.invokeApi("POST", "/settings", { meetingPrompts: false });
+  watcher.accept();
+  await tick();
+  assert.equal((await host.state()).meeting.active, null);
+});
+
 test("meetings exclude older captions and tests, flush the last phrase and outlive the history limit and service", async (t) => {
   const host = await startCaptionHarness(t, { translationEnabled: false, maxHistoryEntries: 50 });
+  host.caption(Array.from({ length: 51 }, (_, i) => "Older caption " + i + "!").join("\n"));
+  host.caption("");
   host.caption("Before the meeting.");
   const start = await host.invokeApi("POST", "/meetings", { action: "start", title: "Progress" });
   const id = start.data.id;
@@ -171,6 +260,8 @@ test("meetings exclude older captions and tests, flush the last phrase and outli
   host.caption(Array.from({ length: 55 }, (_, i) => "Item number " + i + "!").join("\n") + "\nLast words");
   await host.invokeApi("POST", "/meetings", { action: "stop", id });
   assert.equal((await host.state()).history.length, 50);
+  assert.doesNotMatch(JSON.stringify((await host.state()).history), /Item number|Last words/);
+  assert.doesNotMatch((await host.invokeApi("GET", "/export?format=txt")).data.content, /Item number|Last words/);
   await host.invokeApi("POST", "/action", { action: "clear-history" });
   const other = createHostHarness();
   try {

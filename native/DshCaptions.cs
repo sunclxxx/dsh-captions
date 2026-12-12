@@ -182,9 +182,6 @@ namespace DshCaptions
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
-
         public static void EnableDpiAwareness()
         {
             try
@@ -231,18 +228,13 @@ namespace DshCaptions
             catch { }
         }
 
-        public static void TrimMemory()
-        {
-            try
-            {
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
-                SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, new IntPtr(-1), new IntPtr(-1));
-            }
-            catch { }
-        }
-
+        private static bool _systemDark = true;
+        private static DateTime _themeExpiry;
         public static bool IsSystemDarkMode()
         {
+            DateTime now = DateTime.UtcNow;
+            if (now < _themeExpiry) return _systemDark;
+            _themeExpiry = now.AddSeconds(2);
             try
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
@@ -250,12 +242,12 @@ namespace DshCaptions
                     if (key != null)
                     {
                         object val = key.GetValue("AppsUseLightTheme");
-                        if (val is int) return ((int)val) == 0;
+                        if (val is int) _systemDark = ((int)val) == 0;
                     }
                 }
             }
             catch { }
-            return true;
+            return _systemDark;
         }
     }
 
@@ -616,6 +608,7 @@ namespace DshCaptions
 
     internal sealed class RenderItem
     {
+        public string speaker = "";
         public string sourceText = "";
         public string translatedText = "";
         public string error = "";
@@ -829,10 +822,7 @@ namespace DshCaptions
         {
             try
             {
-                if (Win32.IsIconic(hWnd))
-                {
-                    Win32.ShowWindow(hWnd, Win32.SW_SHOWNOACTIVATE);
-                }
+                bool minimized = Win32.IsIconic(hWnd);
 
                 // Make 100% transparent & click-through FIRST so waking XAML/UIA with SW_SHOWNOACTIVATE causes zero flash
                 long ex = Win32.GetWindowLongPtr(hWnd, Win32.GWL_EXSTYLE).ToInt64();
@@ -853,8 +843,8 @@ namespace DshCaptions
 
                 // Keep alpha=0 during spawn/reposition/wakeup (guaranteed invisible);
                 // once strictly offscreen & visible, use alpha=1 so DWM/WinUI composition & UIA never treat it as occluded.
-                byte desiredAlpha = (intersectsVs || !isVis) ? (byte)0 : (byte)1;
-                if (_lastAppliedAlpha != desiredAlpha && Win32.SetLayeredWindowAttributes(hWnd, 0, desiredAlpha, Win32.LWA_ALPHA))
+                byte desiredAlpha = (intersectsVs || !isVis || minimized) ? (byte)0 : (byte)1;
+                if ((_lastAppliedAlpha != desiredAlpha || nextEx != ex) && Win32.SetLayeredWindowAttributes(hWnd, 0, desiredAlpha, Win32.LWA_ALPHA))
                 {
                     _appliedLayeredAlpha = true;
                     _lastAppliedAlpha = desiredAlpha;
@@ -876,7 +866,7 @@ namespace DshCaptions
                 // CRITICAL (Win11 22H2-26H2): LiveCaptions spawned with SW_HIDE stays WS_VISIBLE=false and NEVER
                 // attaches its XAML UI Automation tree (UIA descendants = 0). Waking it with SW_SHOWNOACTIVATE
                 // AFTER setting alpha=0 and moving offscreen mounts UIA cleanly with zero on-screen flash.
-                if (ensureVisible && !isVis)
+                if (minimized || (ensureVisible && !isVis))
                 {
                     Win32.SetLayeredWindowAttributes(hWnd, 0, 0, Win32.LWA_ALPHA);
                     Win32.ShowWindow(hWnd, Win32.SW_SHOWNOACTIVATE);
@@ -3313,11 +3303,6 @@ namespace DshCaptions
                 CommitBitmap(bmp, x, y);
             }
 
-            if (movedOrResized || force)
-            {
-                Win32.SetWindowPos(Handle, Win32.HWND_TOPMOST, x, y, w, h,
-                    Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
-            }
         }
 
         private void CommitBitmap(Bitmap bmp, int screenX, int screenY)
@@ -3338,7 +3323,8 @@ namespace DshCaptions
                 blend.BlendFlags = 0;
                 blend.SourceConstantAlpha = 255;
                 blend.AlphaFormat = Win32.AC_SRC_ALPHA;
-                Win32.UpdateLayeredWindow(Handle, screenDc, ref ptDst, ref size, memDc, ref ptSrc, 0, ref blend, Win32.ULW_ALPHA);
+                if (Win32.UpdateLayeredWindow(Handle, screenDc, ref ptDst, ref size, memDc, ref ptSrc, 0, ref blend, Win32.ULW_ALPHA))
+                    UpdateBounds();
             }
             finally
             {
@@ -3366,7 +3352,13 @@ namespace DshCaptions
         private CatalogState _catalog = new CatalogState();
         private List<RenderItem> _items = new List<RenderItem>();
         private string _statusHint = "实时字幕已静默就绪 · 正在聆听音频...";
-        private bool _recording;
+        private MeetingWindow _meeting;
+        private bool _stayHidden;
+        private readonly System.Windows.Forms.Timer _frameTimer = new System.Windows.Forms.Timer { Interval = 16 };
+        private readonly System.Windows.Forms.Timer _shrinkTimer = new System.Windows.Forms.Timer { Interval = 750 };
+        private int _bodyHeight;
+        private int _shrinkTarget;
+        private Bitmap _surface;
         private bool _dragging = false;
         private bool _snapCenterGuide = false;
         private Point _dragCursorStart;
@@ -3380,6 +3372,7 @@ namespace DshCaptions
         private int _resizeStartCenterX = 0;
         private bool _hasAppliedInitialPosition = false;
         private bool _deferAnchorBottomUpdate = false;
+        private Point? _pendingPosition;
         private bool _hovered = false;
         private bool _lockedCardHover = false;
         private bool _lockedCornerHover = false;
@@ -3394,7 +3387,7 @@ namespace DshCaptions
         private System.Windows.Forms.Timer _lockPollTimer;
         private System.Windows.Forms.Timer _hoverLeaveTimer;
 
-        private int _anchorBottomY = -1;
+        private int _anchorBottomY = int.MinValue;
         private float _dpiScale = 1.0f;
         private string _lastRenderSig = null;
         private Bitmap _measureBmp;
@@ -3413,6 +3406,14 @@ namespace DshCaptions
         {
             _onStopRequested = onStopRequested;
             _onRefreshModels = onRefreshModels;
+            _frameTimer.Tick += delegate { _frameTimer.Stop(); RenderLayered(); };
+            _shrinkTimer.Tick += delegate
+            {
+                _shrinkTimer.Stop();
+                if (_dragging || _resizeEdge != 0 || _hovered) { _shrinkTimer.Start(); return; }
+                _bodyHeight = 0;
+                RenderLayered(true);
+            };
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -3450,7 +3451,7 @@ namespace DshCaptions
                 if (!_cfg.clickThrough && !_hovered)
                 {
                     _hovered = true;
-                    RenderLayered();
+                    ScheduleFrame();
                 }
             };
             MouseLeave += delegate
@@ -3485,7 +3486,7 @@ namespace DshCaptions
                 bool changed = false;
                 if (_hovered) { _hovered = false; changed = true; }
                 if (_hoverBtnId != null) { _hoverBtnId = null; changed = true; }
-                if (changed) RenderLayered();
+                if (changed) ScheduleFrame();
             };
 
             // Lightweight timer ONLY active while clickThrough==true so hovering card reveals the unlock pill
@@ -3542,6 +3543,10 @@ namespace DshCaptions
         {
             if (disposing)
             {
+                _frameTimer.Dispose();
+                _shrinkTimer.Dispose();
+                if (_surface != null) { _surface.Dispose(); _surface = null; }
+                if (_meeting != null) { _meeting.Dispose(); _meeting = null; }
                 if (_hoverLeaveTimer != null) { _hoverLeaveTimer.Stop(); _hoverLeaveTimer.Dispose(); _hoverLeaveTimer = null; }
                 if (_lockPollTimer != null) { _lockPollTimer.Stop(); _lockPollTimer.Dispose(); _lockPollTimer = null; }
                 if (_unlockPill != null && !_unlockPill.IsDisposed) { _unlockPill.Close(); _unlockPill.Dispose(); _unlockPill = null; }
@@ -3584,11 +3589,6 @@ namespace DshCaptions
                 }
                 catch { }
                 _unlockPill = null;
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    Thread.Sleep(500);
-                    Win32.TrimMemory();
-                });
             }
         }
 
@@ -3605,7 +3605,7 @@ namespace DshCaptions
             if (_unlockPill == null || _unlockPill.IsDisposed)
             {
                 _unlockPill = new UnlockPillForm(delegate { HandleButtonClick("unlock"); });
-                _unlockPill.Show(this);
+                var pillHandle = _unlockPill.Handle;
                 createdNow = true;
             }
 
@@ -3621,12 +3621,16 @@ namespace DshCaptions
             int topY = baseY + (int)Math.Round(_cardBoundsRect.Y + 7f * _dpiScale);
             bool dark = _cfg.ResolveDark();
             _unlockPill.SyncLayout(rightX, topY, dark, _dpiScale, _lockedCardHover, force || createdNow);
+            if (createdNow) _unlockPill.Show(this);
         }
 
         private void EnsureFonts(float primaryPx, float secondaryPx, float badgePx)
         {
             string pref = _cfg.fontFamily ?? "auto";
             bool familyChanged = pref != _cachedFontPref;
+            if (!familyChanged && _fontPrimary != null && _fontSecondary != null && _fontBadge != null &&
+                Math.Abs(_cachedPrimaryPx - primaryPx) <= 0.2f && Math.Abs(_cachedSecondaryPx - secondaryPx) <= 0.2f &&
+                Math.Abs(_cachedBadgePx - badgePx) <= 0.2f) return;
             string priFam, secFam;
             FontStyle priStyle;
             FontResolver.Resolve(pref, out priFam, out priStyle, out secFam);
@@ -3676,26 +3680,16 @@ namespace DshCaptions
             base.OnHandleCreated(e);
             UpdateDpiScale();
             ApplyClickThroughStyle();
-            if (!_hasAppliedInitialPosition) EnsureInitialPosition();
-            RenderLayered(true);
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            if (_stayHidden) return;
             UpdateDpiScale();
             ApplyClickThroughStyle();
             if (!_hasAppliedInitialPosition) EnsureInitialPosition();
-            RenderLayered(true);
-            Win32.SetWindowPos(
-                Handle,
-                Win32.HWND_TOPMOST,
-                Left,
-                Top,
-                Width,
-                Height,
-                Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW
-            );
+            RenderLayered();
             if (_cfg.clickThrough)
             {
                 SyncUnlockPill(true);
@@ -3711,12 +3705,12 @@ namespace DshCaptions
             }
             if (m.Msg == Win32.WM_DPICHANGED)
             {
+                base.WndProc(ref m);
                 UpdateDpiScale();
-                if (_cfg.overlayX == -1 && _cfg.overlayY == -1)
-                {
-                    CenterHorizontally(false, false);
-                }
-                RenderLayered(true);
+                _bodyHeight = 0;
+                _lastRenderSig = null;
+                ScheduleFrame();
+                return;
             }
             base.WndProc(ref m);
         }
@@ -3753,7 +3747,7 @@ namespace DshCaptions
                     Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
             }
 
-            if (_cfg.clickThrough)
+            if (_cfg.clickThrough && !_stayHidden)
             {
                 if (!_lockPollTimer.Enabled) _lockPollTimer.Start();
                 SyncUnlockPill(true);
@@ -3787,13 +3781,12 @@ namespace DshCaptions
             Screen scr = Screen.FromControl(this);
             Rectangle wa = scr.WorkingArea;
             int x = wa.Left + (wa.Width - totalW) / 2;
-            Left = x;
+            _pendingPosition = new Point(x, Top);
             if (alsoResetBottom)
             {
                 int bottom = wa.Bottom - (int)Math.Round(34 * _dpiScale);
                 _anchorBottomY = bottom;
                 _deferAnchorBottomUpdate = false;
-                Top = Math.Max(wa.Top + 8, bottom - Height);
             }
             RenderLayered(true);
             if (emitMoved) EmitMoved();
@@ -3828,25 +3821,18 @@ namespace DshCaptions
             int maxTop = Math.Max(vs.Top, vs.Bottom - 60);
             int clampedX = Math.Max(vs.Left, Math.Min(maxLeft, _cfg.overlayX));
             int clampedY = Math.Max(vs.Top, Math.Min(maxTop, _cfg.overlayY));
-            Left = clampedX;
-            Top = clampedY;
-            _anchorBottomY = -1;
+            _pendingPosition = new Point(clampedX, clampedY);
+            _anchorBottomY = int.MinValue;
             _deferAnchorBottomUpdate = true;
         }
 
         private void EnsureInitialPosition()
         {
-            UpdateDpiScale();
-            int shadow = GetShadowMargin();
-            int cardW = Math.Max(320, (int)Math.Round(_cfg.overlayWidth * _dpiScale));
-            int totalW = cardW + shadow * 2;
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            _hasAppliedInitialPosition = true;
             if (_cfg.overlayX == -1 && _cfg.overlayY == -1)
             {
-                Left = wa.Left + (wa.Width - totalW) / 2;
-                _anchorBottomY = wa.Bottom - (int)Math.Round(34 * _dpiScale);
+                _anchorBottomY = Screen.PrimaryScreen.WorkingArea.Bottom - (int)Math.Round(34 * _dpiScale);
                 _deferAnchorBottomUpdate = false;
-                Top = Math.Max(wa.Top + 8, _anchorBottomY - Height);
             }
             else
             {
@@ -3861,7 +3847,14 @@ namespace DshCaptions
             bool prevClick = _cfg.clickThrough;
             int prevX = _cfg.overlayX;
             int prevY = _cfg.overlayY;
+            if (_dragging || _resizeEdge != 0)
+            {
+                next.overlayX = prevX;
+                next.overlayY = prevY;
+                if (_resizeEdge != 0) next.overlayWidth = _cfg.overlayWidth;
+            }
             _cfg = next;
+            if (_meeting != null) _meeting.SetTheme(_cfg.ResolveDark());
 
             UpdateDpiScale();
             if (prevClick != _cfg.clickThrough)
@@ -3902,7 +3895,7 @@ namespace DshCaptions
                     CenterHorizontally(true, false);
                     return;
                 }
-                CenterHorizontally(false, false);
+                ScheduleFrame();
                 return;
             }
 
@@ -3913,7 +3906,7 @@ namespace DshCaptions
                 return;
             }
 
-            RenderLayered();
+            ScheduleFrame();
         }
 
         public void UpdateCatalog(CatalogState nextCatalog)
@@ -3923,15 +3916,60 @@ namespace DshCaptions
             {
                 _popup.SyncFromState(_cfg, _catalog);
             }
-            RenderLayered();
+            ScheduleFrame();
         }
 
-        public void UpdateContent(List<RenderItem> items, string statusHint, bool recording)
+        public void SetPresentation(bool hidden)
         {
-            _recording = recording;
+            _stayHidden = hidden;
+            if (hidden)
+            {
+                _frameTimer.Stop();
+                _shrinkTimer.Stop();
+                _lockPollTimer.Stop();
+                _hoverLeaveTimer.Stop();
+                if (_popup != null && !_popup.IsDisposed) _popup.Close();
+                DestroyUnlockPill();
+                _hovered = false;
+                _hoverBtnId = null;
+                Hide();
+            }
+            else
+            {
+                _lastRenderSig = null;
+                _bodyHeight = 0;
+                if (!_hasAppliedInitialPosition) EnsureInitialPosition();
+                RenderLayered(true);
+                Show();
+                ApplyClickThroughStyle();
+            }
+        }
+
+        private void ScheduleFrame()
+        {
+            if (!_stayHidden && !_frameTimer.Enabled && !IsDisposed) _frameTimer.Start();
+        }
+
+        public void UpdateContent(List<RenderItem> items, string statusHint, bool recording, string title, string badge, long startedAt)
+        {
+            if (recording)
+            {
+                if (_meeting == null)
+                {
+                    SetPresentation(true);
+                    _meeting = new MeetingWindow();
+                    _meeting.SetTheme(_cfg.ResolveDark());
+                }
+                _meeting.Display(items, statusHint, title, badge, startedAt);
+                if (!_meeting.Visible) _meeting.Show();
+                return;
+            }
+            bool restore = _meeting != null;
+            if (restore) { _meeting.Dispose(); _meeting = null; }
             _items = items ?? new List<RenderItem>();
             if (statusHint != null) _statusHint = statusHint;
-            RenderLayered();
+            if (restore) SetPresentation(false);
+            else ScheduleFrame();
         }
 
         private string HitTestButton(Point localPt)
@@ -3979,7 +4017,7 @@ namespace DshCaptions
         private void ApplyLocalPreview(Dictionary<string, object> patch)
         {
             _cfg.ApplyDict(patch);
-            RenderLayered();
+            ScheduleFrame();
         }
 
         private void ApplyLocalPatch(Dictionary<string, object> patch)
@@ -3996,7 +4034,7 @@ namespace DshCaptions
                 }
             }
             ApplyClickThroughStyle();
-            RenderLayered();
+            ScheduleFrame();
             IpcOut.SendPatch(patch);
         }
 
@@ -4109,11 +4147,6 @@ namespace DshCaptions
                     _hoverBtnId = null;
                 }
                 RenderLayered();
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    Thread.Sleep(600);
-                    Win32.TrimMemory();
-                });
             };
 
             int px = Math.Max(wa.Left + 8, Math.Min(wa.Right - _popup.Width - 8, Right - _popup.Width - GetShadowMargin()));
@@ -4168,20 +4201,9 @@ namespace DshCaptions
                 int rawLogical = (int)Math.Round((_resizeEdge == 1 ? dx : -dx) / _dpiScale);
                 if (_resizeWasAutoCenter) rawLogical *= 2;
                 int nextW = Math.Max(420, Math.Min(1600, _resizeStartWidth + rawLogical));
-                int shadow = GetShadowMargin();
-                int newCardW = Math.Max(320, (int)Math.Round(nextW * _dpiScale));
-                int newTotalW = newCardW + shadow * 2;
-                if (_resizeWasAutoCenter)
-                {
-                    Left = _resizeStartCenterX - newTotalW / 2;
-                }
-                else if (_resizeEdge == -1)
-                {
-                    int rightAnchor = _resizeStartLeft + _resizeStartCardW + shadow * 2;
-                    Left = rightAnchor - newTotalW;
-                }
+                if (_cfg.overlayWidth == nextW) return;
                 _cfg.overlayWidth = nextW;
-                RenderLayered();
+                ScheduleFrame();
                 return;
             }
 
@@ -4230,7 +4252,7 @@ namespace DshCaptions
                 if (lhit != _hoverBtnId)
                 {
                     _hoverBtnId = lhit;
-                    RenderLayered();
+                    ScheduleFrame();
                 }
                 return;
             }
@@ -4241,13 +4263,14 @@ namespace DshCaptions
             if (hit != _hoverBtnId)
             {
                 _hoverBtnId = hit;
-                RenderLayered();
+                ScheduleFrame();
             }
         }
 
         private void CommitResizeIfActive()
         {
             if (_resizeEdge == 0) return;
+            if (_frameTimer.Enabled) { _frameTimer.Stop(); RenderLayered(true); }
             int edge = _resizeEdge;
             bool wasAutoCenter = _resizeWasAutoCenter;
             _resizeEdge = 0;
@@ -4432,7 +4455,7 @@ namespace DshCaptions
 
         public void RenderLayered(bool force = false)
         {
-            if (!IsHandleCreated || IsDisposed) return;
+            if (!IsHandleCreated || IsDisposed || _stayHidden) return;
 
             UpdateDpiScale();
             int shadow = GetShadowMargin();
@@ -4464,7 +4487,7 @@ namespace DshCaptions
                  .Append('|').Append(showToolbar ? 'B' : '0').Append('|').Append(_hoverBtnId ?? "")
                  .Append('|').Append(_snapCenterGuide ? 'S' : '0').Append('|').Append(_resizeEdge)
                  .Append('|').Append(_catalog.activeModelName).Append('|').Append(_catalog.activeEffectiveEffort)
-                 .Append('|').Append(_recording).Append('|').Append(_statusHint ?? "");
+                 .Append('|').Append(_items.Count == 0 ? (_statusHint ?? "") : "");
             int sigStart = Math.Max(0, _items.Count - _cfg.maxLines);
             for (int i = sigStart; i < _items.Count; i++)
             {
@@ -4625,9 +4648,33 @@ namespace DshCaptions
                     }
                 }
 
-                float toolbarH = showToolbar ? (float)Math.Ceiling(32f * _dpiScale) : 0f;
-                int cardH = Math.Max((int)Math.Round(56 * _dpiScale), (int)Math.Ceiling(padY * 2f + totalContentH + toolbarH));
-                int totalH = cardH + shadow * 2;
+                // Keep a transparent slot for the hover toolbar. Commit the
+                // pixels, new size and new position together in one Win32 call.
+                int barSlot = (int)Math.Ceiling(32f * _dpiScale);
+                int toolbarH = showToolbar ? barSlot : 0;
+                int wanted = Math.Max((int)Math.Round(56 * _dpiScale), (int)Math.Ceiling(padY * 2f + totalContentH));
+                if (wanted >= _bodyHeight)
+                {
+                    _bodyHeight = wanted;
+                    _shrinkTimer.Stop();
+                }
+                else if (!_shrinkTimer.Enabled || wanted != _shrinkTarget)
+                {
+                    _shrinkTarget = wanted;
+                    _shrinkTimer.Stop();
+                    _shrinkTimer.Start();
+                }
+                int cardH = _bodyHeight + toolbarH;
+                int totalH = _bodyHeight + barSlot + shadow * 2;
+                int dstX = _pendingPosition.HasValue ? _pendingPosition.Value.X : Left;
+                int dstY = _pendingPosition.HasValue ? _pendingPosition.Value.Y : Top;
+                _pendingPosition = null;
+                if (_resizeEdge != 0)
+                {
+                    if (_anchorBottomY != int.MinValue) dstY = _anchorBottomY - totalH;
+                    if (_resizeWasAutoCenter) dstX = _resizeStartCenterX - totalW / 2;
+                    else if (_resizeEdge == -1) dstX = _resizeStartLeft + _resizeStartCardW + shadow * 2 - totalW;
+                }
 
                 if (!_dragging && _resizeEdge == 0)
                 {
@@ -4635,26 +4682,23 @@ namespace DshCaptions
                     {
                         Screen scr = Screen.FromControl(this);
                         Rectangle wa = scr.WorkingArea;
-                        Left = wa.Left + (wa.Width - totalW) / 2;
+                        dstX = wa.Left + (wa.Width - totalW) / 2;
                     }
                     if (_deferAnchorBottomUpdate)
                     {
                         _deferAnchorBottomUpdate = false;
-                        _anchorBottomY = Top + totalH;
+                        _anchorBottomY = dstY + totalH;
                     }
-                    else if (_anchorBottomY > 0)
+                    else if (_anchorBottomY != int.MinValue)
                     {
                         int newTop = _anchorBottomY - totalH;
                         Rectangle vs = SystemInformation.VirtualScreen;
                         newTop = Math.Max(vs.Top, Math.Min(vs.Bottom - 40, newTop));
-                        Top = newTop;
+                        dstY = newTop;
                     }
                 }
-                Width = totalW;
-                Height = totalH;
-
                 float cardX = shadow;
-                float cardY = shadow;
+                float cardY = shadow + barSlot - toolbarH;
                 float radius = (float)Math.Round(16f * _dpiScale);
                 float btnSz = (float)Math.Round(24f * _dpiScale);
                 float btnGap = (float)Math.Round(4f * _dpiScale);
@@ -4699,7 +4743,12 @@ namespace DshCaptions
                     }
                 }
 
-                using (var bmp = new Bitmap(totalW, totalH, PixelFormat.Format32bppPArgb))
+                if (_surface == null || _surface.Width != totalW || _surface.Height != totalH)
+                {
+                    if (_surface != null) _surface.Dispose();
+                    _surface = new Bitmap(totalW, totalH, PixelFormat.Format32bppPArgb);
+                }
+                Bitmap bmp = _surface;
                 using (var g = Graphics.FromImage(bmp))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -4762,12 +4811,6 @@ namespace DshCaptions
                         }
                     }
 
-                    // A persistent marker stays visible even in click-through mode.
-                    if (_recording && !showToolbar)
-                    {
-                        using (var mark = new SolidBrush(Color.FromArgb(245, 244, 63, 74)))
-                            g.FillEllipse(mark, cardX + 14f * _dpiScale, cardY + 14f * _dpiScale, 7f * _dpiScale, 7f * _dpiScale);
-                    }
                     // Unlocked hover toolbar
                     if (showToolbar)
                     {
@@ -4802,10 +4845,7 @@ namespace DshCaptions
                         float dotSz = 5.5f * _dpiScale;
                         float lx = bxBrand + brandSz + 7f * _dpiScale;
                         float ly = cardY + 8f * _dpiScale + (btnSz - dotSz) * 0.5f;
-                        if (_recording && _resizeEdge == 0 && string.IsNullOrEmpty(_hoverBtnId))
-                            leftLabel = "记录中 · " + leftLabel;
-                        using (var db = new SolidBrush(_recording ? Color.FromArgb(245, 244, 63, 74) :
-                            (_cfg.translationEnabled ? Color.FromArgb(230, 52, 211, 153) : Color.FromArgb(200, 148, 163, 184))))
+                        using (var db = new SolidBrush(_cfg.translationEnabled ? Color.FromArgb(230, 52, 211, 153) : Color.FromArgb(200, 148, 163, 184)))
                         {
                             g.FillEllipse(db, lx, ly, dotSz, dotSz);
                         }
@@ -4858,7 +4898,7 @@ namespace DshCaptions
                     }
 
                     // Subtitle text blocks
-                    float curY = cardY + padY + toolbarH;
+                    float curY = cardY + padY + toolbarH + (_bodyHeight - wanted);
                     using (var priBrush = new SolidBrush(primaryFg))
                     using (var livePriBrush = new SolidBrush(livePrimaryFg))
                     using (var secBrush = new SolidBrush(secondaryFg))
@@ -4919,7 +4959,7 @@ namespace DshCaptions
                         }
                     }
 
-                    CommitBitmapToLayeredWindow(bmp);
+                    CommitBitmapToLayeredWindow(bmp, dstX, dstY);
                 }
             }
             if (_cfg.clickThrough)
@@ -4928,7 +4968,7 @@ namespace DshCaptions
             }
         }
 
-        private void CommitBitmapToLayeredWindow(Bitmap bmp)
+        private void CommitBitmapToLayeredWindow(Bitmap bmp, int dstX, int dstY)
         {
             IntPtr screenDc = Win32.GetDC(IntPtr.Zero);
             IntPtr memDc = Win32.CreateCompatibleDC(screenDc);
@@ -4942,14 +4982,14 @@ namespace DshCaptions
 
                 var size = new Win32.SIZE(bmp.Width, bmp.Height);
                 var pointSource = new Win32.POINT(0, 0);
-                var topPos = new Win32.POINT(Left, Top);
+                var topPos = new Win32.POINT(dstX, dstY);
                 var blend = new Win32.BLENDFUNCTION();
                 blend.BlendOp = Win32.AC_SRC_OVER;
                 blend.BlendFlags = 0;
                 blend.SourceConstantAlpha = 255;
                 blend.AlphaFormat = Win32.AC_SRC_ALPHA;
 
-                Win32.UpdateLayeredWindow(
+                bool committed = Win32.UpdateLayeredWindow(
                     Handle,
                     screenDc,
                     ref topPos,
@@ -4960,6 +5000,11 @@ namespace DshCaptions
                     ref blend,
                     Win32.ULW_ALPHA
                 );
+                // UpdateLayeredWindow can bypass the usual WM_WINDOWPOSCHANGED notification.
+                // Read back the new bounds without issuing a second move or resize.
+                if (committed && (Left != dstX || Top != dstY || Width != bmp.Width || Height != bmp.Height))
+                    UpdateBounds();
+                if (!committed) _lastRenderSig = null;
             }
             finally
             {
@@ -4982,6 +5027,8 @@ namespace DshCaptions
 
             int parentPid = -1;
             bool noBridge = false;
+            bool meetingOnly = Array.IndexOf(args, "--meeting-only") >= 0;
+            bool waitForConfig = Array.IndexOf(args, "--defer-show") >= 0;
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--parent-pid" && i + 1 < args.Length)
@@ -4997,6 +5044,11 @@ namespace DshCaptions
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (Array.IndexOf(args, "--watch-meetings") >= 0)
+            {
+                MeetingWatch.Run();
+                return;
+            }
 
             var bridge = new LiveCaptionsBridge();
             CaptionOverlayForm form = null;
@@ -5017,6 +5069,7 @@ namespace DshCaptions
             form.FormClosed += delegate
             {
                 formReady.Set();
+                Application.ExitThread();
             };
 
             Application.ApplicationExit += delegate
@@ -5070,6 +5123,8 @@ namespace DshCaptions
             // Stdin JSON-lines command reader (raw UTF-8 pipe stream, safe under /target:winexe)
             var stdinThread = new Thread(delegate()
             {
+                bool inMeeting = meetingOnly;
+                bool hideSystem = true;
                 var ser = new JavaScriptSerializer();
                 ser.MaxJsonLength = 4 * 1024 * 1024;
                 formReady.Wait(5000);
@@ -5097,10 +5152,15 @@ namespace DshCaptions
                                 {
                                     var cfg = new OverlayConfig();
                                     cfg.ApplyDict(sDict);
-                                    bridge.SetHideSystemWindow(cfg.hideSystemCaptions);
+                                    hideSystem = cfg.hideSystemCaptions;
+                                    bridge.SetHideSystemWindow(inMeeting || hideSystem);
                                     if (form.IsHandleCreated && !form.IsDisposed)
                                     {
-                                        form.BeginInvoke((MethodInvoker)delegate { form.UpdateConfig(cfg); });
+                                        form.BeginInvoke((MethodInvoker)delegate {
+                                            form.UpdateConfig(cfg);
+                                            if (waitForConfig && !meetingOnly) form.SetPresentation(false);
+                                            waitForConfig = false;
+                                        });
                                     }
                                 }
                             }
@@ -5125,6 +5185,7 @@ namespace DshCaptions
                                         if (idict == null) continue;
                                         var ri = new RenderItem();
                                         object v;
+                                        if (idict.TryGetValue("speaker", out v) && v is string) ri.speaker = (string)v;
                                         if (idict.TryGetValue("sourceText", out v) && v is string) ri.sourceText = (string)v;
                                         if (idict.TryGetValue("translatedText", out v) && v is string) ri.translatedText = (string)v;
                                         if (idict.TryGetValue("error", out v) && v is string) ri.error = (string)v;
@@ -5137,9 +5198,20 @@ namespace DshCaptions
                                 string hint = msg.TryGetValue("statusHint", out statusObj) && statusObj is string ? (string)statusObj : null;
                                 object recordingObj;
                                 bool recording = msg.TryGetValue("recording", out recordingObj) && recordingObj is bool && (bool)recordingObj;
+                                if (meetingOnly && !recording) continue;
+                                if (inMeeting != recording)
+                                {
+                                    inMeeting = recording;
+                                    bridge.SetHideSystemWindow(inMeeting || hideSystem);
+                                }
+                                object field;
+                                string title = msg.TryGetValue("title", out field) ? field as string : null;
+                                string badge = msg.TryGetValue("badge", out field) ? field as string : null;
+                                long startedAt;
+                                long.TryParse(msg.TryGetValue("startedAt", out field) ? Convert.ToString(field) : "", out startedAt);
                                 if (form.IsHandleCreated && !form.IsDisposed)
                                 {
-                                    form.BeginInvoke((MethodInvoker)delegate { form.UpdateContent(list, hint, recording); });
+                                    form.BeginInvoke((MethodInvoker)delegate { form.UpdateContent(list, hint, recording, title, badge, startedAt); });
                                 }
                             }
                             else if (type == "action")
@@ -5198,8 +5270,11 @@ namespace DshCaptions
             stdinThread.IsBackground = true;
             stdinThread.Start();
 
-            form.Shown += delegate
+            form.SetPresentation(true);
+            var hiddenHandle = form.Handle;
+            form.BeginInvoke((MethodInvoker)delegate
             {
+                if (!meetingOnly && !waitForConfig) form.SetPresentation(false);
                 formReady.Set();
                 if (!noBridge)
                 {
@@ -5209,14 +5284,10 @@ namespace DshCaptions
                 ready["type"] = "ready";
                 ready["pid"] = Process.GetCurrentProcess().Id;
                 IpcOut.Send(ready);
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    Thread.Sleep(1500);
-                    Win32.TrimMemory();
-                });
-            };
+            });
 
-            Application.Run(form);
+            try { Application.Run(); }
+            finally { form.Dispose(); }
         }
     }
 }
