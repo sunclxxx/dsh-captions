@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import vm from "node:vm";
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-captions-test-"));
@@ -34,259 +37,16 @@ const {
   getRuntimeStatus,
   getSourceFingerprint
 } = await import("../lib/runtime-builder.js");
-const { apply } = await import("../lib/index.js");
+const { createMockLlm, createHostHarness, startCaptionHarness } = await import("./host-harness.mjs");
 
 const CSC_PATH = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe";
 const HAS_WINDOWS_CSC = process.platform === "win32" && fs.existsSync(CSC_PATH);
+const cliManifest = process.env.DSH_CLI_PACKAGE_JSON || (process.env.APPDATA &&
+  path.join(process.env.APPDATA, "npm/node_modules/@deepseek-ai/dsh/package.json"));
 
 after(() => {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 });
-
-function createMockLlm(overrides = {}) {
-  const recordedCalls = [];
-  const resolveSignals = [];
-  const llm = {
-    listProviders() {
-      return [
-        { id: "deepseek-account", name: "DeepSeek Account" },
-        { id: "codearts", name: "CodeArts" },
-        { id: "workbuddy", name: "WorkBuddy" }
-      ];
-    },
-    listConfigurableProviders() {
-      return [
-        { provider: "deepseek-account", displayName: "DeepSeek 官方账号" },
-        { provider: "codearts", displayName: "华为云 CodeArts" },
-        { provider: "workbuddy", displayName: "腾讯 WorkBuddy" }
-      ];
-    },
-    async listModels(provider) {
-      if (provider === "deepseek-account") {
-        return [
-          { provider, id: "deepseek-reasoner", name: "DeepSeek Reasoner" },
-          { provider, id: "deepseek-chat", name: "DeepSeek V3 Chat" }
-        ];
-      }
-      if (provider === "codearts") {
-        return [{ provider, id: "glm-5", name: "GLM-5" }];
-      }
-      if (provider === "workbuddy") {
-        return [{ provider, id: "claude-sonnet-4", name: "Claude Sonnet 4" }];
-      }
-      return [];
-    },
-    async resolveModelInfo(provider, model, signal) {
-      if (signal) resolveSignals.push({ provider, model, signal });
-      return {
-        provider,
-        id: model,
-        name: model,
-        reasoning: {
-          efforts: [
-            { id: "off", name: "Off" },
-            { id: "low", name: "Low" },
-            { id: "high", name: "High" }
-          ],
-          defaultEffort: "high"
-        }
-      };
-    },
-    async prepareCall(config, _signal, configure) {
-      const fakeModelInfo = await this.resolveModelInfo(config.provider, config.model);
-      const { provider, model, ...controls } = config;
-      const adjusted = configure ? configure(controls, fakeModelInfo) : controls;
-      const resolvedConfig = { provider, model, ...adjusted };
-      return {
-        config: resolvedConfig,
-        async *stream(options) {
-          recordedCalls.push(options);
-          yield { type: "reasoning-delta", index: 0, text: "should be ignored" };
-          yield { type: "text-delta", index: 1, text: "你好，" };
-          yield { type: "text-delta", index: 1, text: "实时字幕已就绪！" };
-          yield { type: "finish", reason: { kind: "stop" } };
-        }
-      };
-    },
-    ...overrides
-  };
-  return { llm, recordedCalls, resolveSignals };
-}
-
-function createHostHarness(llmOverrides = {}, extraOptions = {}) {
-  const { llm, recordedCalls, resolveSignals } = createMockLlm(llmOverrides);
-  const mockAgentDefaultModel = {
-    currentSelection() {
-      return { provider: "deepseek-account", model: "deepseek-reasoner" };
-    }
-  };
-  const mockServices = {
-    llm,
-    agentDefaultModel: mockAgentDefaultModel
-  };
-  const eventListeners = new Map();
-  let registeredRoute = null;
-  let allowAuth = true;
-  const disposers = [];
-
-  const mockHostCtx = {
-    fiber: {},
-    get: (k) => mockServices[k],
-    on(event, fn) {
-      if (!eventListeners.has(event)) eventListeners.set(event, []);
-      eventListeners.get(event).push(fn);
-      return () => {
-        const arr = eventListeners.get(event) || [];
-        const i = arr.indexOf(fn);
-        if (i >= 0) arr.splice(i, 1);
-      };
-    },
-    effect(fn) {
-      const clean = fn();
-      if (typeof clean === "function") disposers.push(clean);
-      return () => {};
-    },
-    inject(deps, cb) {
-      if (deps.includes("llm")) {
-        cb({ llm });
-      }
-      if (deps.includes("settings") && extraOptions.settingsService) {
-        cb({
-          settings: extraOptions.settingsService,
-          on: mockHostCtx.on
-        });
-      }
-      if (deps.includes("webServer")) {
-        cb({
-          connection: {
-            admit: () => (allowAuth ? {} : { rejection: "forbidden" })
-          },
-          webServer: {
-            register(route) {
-              registeredRoute = route;
-              return () => {};
-            }
-          },
-          effect(fn) {
-            const clean = fn();
-            if (typeof clean === "function") disposers.push(clean);
-            return () => {};
-          },
-          inject() {}
-        });
-      }
-    }
-  };
-
-  apply(mockHostCtx);
-
-  async function invokeApi(method, subPath, bodyObj, rawBody, headers = {}) {
-    const req = new EventEmitter();
-    req.method = method;
-    req.url = subPath.startsWith("http") ? subPath : `/dsh-captions/api${subPath}`;
-    req.headers = { ...headers };
-    req.destroy = () => {};
-    let statusCode = 0;
-    let rawOut = "";
-    const res = {
-      writeHead(code) {
-        statusCode = code;
-      },
-      write(chunk) {
-        rawOut += chunk || "";
-      },
-      end(chunk) {
-        rawOut += chunk || "";
-      }
-    };
-    const promise = registeredRoute.handler(req, res);
-    if (rawBody !== undefined) {
-      req.emit("data", Buffer.from(rawBody, "utf8"));
-    } else if (bodyObj !== undefined) {
-      req.emit("data", Buffer.from(JSON.stringify(bodyObj), "utf8"));
-    }
-    req.emit("end");
-    await promise;
-    return { status: statusCode, data: JSON.parse(rawOut) };
-  }
-
-  function openSseClient() {
-    const req = new EventEmitter();
-    req.method = "GET";
-    req.url = "/dsh-captions/api/events";
-    req.headers = {};
-    const events = [];
-    let buffer = "";
-    let statusCode = 0;
-    let closed = false;
-    const res = new EventEmitter();
-    res.writeHead = (code) => {
-      statusCode = code;
-    };
-    res.write = (chunk) => {
-      if (closed) throw new Error("closed");
-      buffer += chunk || "";
-      let sep;
-      while ((sep = buffer.indexOf("\n\n")) >= 0) {
-        const block = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        if (!block.trim() || block.startsWith(":")) continue;
-        let event = "message";
-        let dataStr = "";
-        for (const line of block.split("\n")) {
-          if (line.startsWith("event:")) event = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
-        }
-        events.push({
-          event,
-          data: dataStr ? JSON.parse(dataStr) : null
-        });
-      }
-    };
-    res.end = () => {
-      closed = true;
-    };
-    void registeredRoute.handler(req, res);
-    return {
-      statusCode,
-      events,
-      res,
-      req,
-      close() {
-        closed = true;
-        req.emit("close");
-      }
-    };
-  }
-
-  async function emitHostEvent(event, ...args) {
-    for (const fn of eventListeners.get(event) || []) {
-      await fn(...args);
-    }
-  }
-
-  async function cleanup() {
-    for (const d of disposers.splice(0)) {
-      await d();
-    }
-  }
-
-  return {
-    llm,
-    recordedCalls,
-    resolveSignals,
-    mockServices,
-    mockHostCtx,
-    registeredRoute,
-    setAuth: (v) => {
-      allowAuth = v;
-    },
-    invokeApi,
-    openSseClient,
-    emitHostEvent,
-    cleanup
-  };
-}
 
 describe("1. lib/defaults.js — sanitization, export, persistence", () => {
   it("sanitizes unified bounds, multi-monitor negative coords, -1 sentinel, scale & reasoningEffort", () => {
@@ -432,9 +192,61 @@ describe("1. lib/defaults.js — sanitization, export, persistence", () => {
     fs.rmSync(settingsPath, { recursive: true, force: true });
     saveSettings(DEFAULT_SETTINGS);
   });
+
+  it("fits same-frame SRT cues before the next observation and exports only finished translations", () => {
+    const list = [
+      { startedAt: 0, createdAt: 900, sourceText: "One", pending: true, translatedText: "partial draft" },
+      { startedAt: 0, createdAt: 900, sourceText: "Two", error: "max tokens", translatedText: "partial result" },
+      { startedAt: 100, createdAt: 1000, sourceText: "Three", translatedText: "三" }
+    ];
+    const srt = exportHistoryText(list, "srt");
+    assert.match(srt, /00:00:00,000 --> 00:00:00,045/);
+    assert.match(srt, /00:00:00,050 --> 00:00:00,095/);
+    assert.match(srt, /00:00:00,100 --> 00:00:03,300/);
+    for (const format of ["srt", "md", "txt"]) {
+      const content = exportHistoryText(list, format);
+      assert.doesNotMatch(content, /partial/);
+      assert.match(content, /One[\s\S]+Two[\s\S]+三[\s\S]+Three/);
+    }
+  });
 });
 
 describe("2. lib/segmenter.js — abbreviations, CJK, soft/force splits, reset & scroll-off", () => {
+  it("separates short dialogue while keeping punctuation groups, titles and decimal numbers intact", () => {
+    assert.deepEqual(splitTailSentences("好。是吗？！当然。下一步"), {
+      committed: ["好。", "是吗？！", "当然。"], active: "下一步"
+    });
+    assert.deepEqual(splitTailSentences('Hi! Dr. Lee said "Yes." It costs 3.50 today.'), {
+      committed: ["Hi!", 'Dr. Lee said "Yes."'], active: "It costs 3.50 today."
+    });
+    assert.deepEqual(splitTailSentences("Yes. No. Okay.", { minSentenceChars: 7 }), {
+      committed: ["Yes. No."], active: "Okay."
+    });
+    assert.deepEqual(splitTailSentences("No. Try No. 4 first. Okay."), {
+      committed: ["No.", "Try No. 4 first."], active: "Okay."
+    });
+    const line = "长".repeat(300);
+    const split = splitTailSentences(line + "\n继续");
+    assert.equal(split.committed.join(""), line);
+    assert.ok(split.committed.every((s) => s.length <= 135));
+  });
+
+  it("commits the last words on a buffer reset and accepts the same utterance again", () => {
+    const seg = new CaptionSegmenter();
+    seg.ingest("谢谢大家", 1000);
+    assert.deepEqual(seg.ingest("", 1100).committed, [
+      { seq: 1, sourceText: "谢谢大家", startedAt: 1000, createdAt: 1100 }
+    ]);
+    assert.equal(seg.ingest("", 1200).changed, false);
+    assert.equal(seg.ingest("谢谢大家", 1300).active.startedAt, 1300);
+    const idle = seg.ingest("Ready to caption", 1400);
+    assert.equal(idle.committed[0].seq, 2);
+    assert.equal(idle.committed[0].sourceText, "谢谢大家");
+    seg.ingest("此前的文字", 1500);
+    seg.discardCurrentBuffer();
+    assert.equal(seg.ingest("此前的文字。新的一句", 1600).active.sourceText, "新的一句");
+  });
+
   it("handles idle placeholders, abbreviations, decimals, closing quotes, CJK punctuation", () => {
     assert.equal(isSystemIdlePlaceholder("Ready to show live captions in English"), true);
     assert.equal(isSystemIdlePlaceholder("准备就绪，可显示实时字幕"), true);
@@ -563,6 +375,193 @@ describe("2. lib/segmenter.js — abbreviations, CJK, soft/force splits, reset &
 });
 
 describe("3. lib/translator.js — discovery, routing, caching, cancellation & thinking edge cases", () => {
+  it("streams listed and unlisted routes through the installed DSH LlmRuntime", {
+    skip: (!cliManifest || !fs.existsSync(cliManifest)) && "DSH CLI not installed; set DSH_CLI_PACKAGE_JSON to its package.json"
+  }, async () => {
+    const sdk = createRequire(path.resolve(cliManifest));
+    const { Context } = await import(pathToFileURL(sdk.resolve("@deepseek-ai/cordis")).href);
+    const { LlmRuntime, LlmAdapter } = await import(pathToFileURL(sdk.resolve("@deepseek-ai/dsh-llm")).href);
+    const app = new Context();
+    const fiber = await app.plugin(LlmRuntime);
+    const dispatched = [];
+    class LocalAdapter extends LlmAdapter {
+      async listModels(provider) {
+        return provider === "listed" ? [{ provider, id: "model-a", name: "Model A" }] : [];
+      }
+      async resolveModel(provider, id) {
+        return { provider, id, name: id, reasoning: { efforts: [{ id: "quick", name: "Quick" }] } };
+      }
+      async *stream(options) {
+        dispatched.push([options.provider, options.model, options.reasoningEffort]);
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "text-delta", index: 0, text: "本地测试" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "本地测试" } };
+        yield { type: "finish", reason: { kind: "stop" } };
+      }
+    }
+    try {
+      app.llm.registerAdapter(["listed", "unlisted"], new LocalAdapter());
+      const translator = new DshSubtitleTranslator(app);
+      for (const [provider, model] of [["listed", "model-a"], ["unlisted", "custom/v2"]]) {
+        const settings = { ...DEFAULT_SETTINGS, modelMode: "manual", provider, model };
+        const catalog = await discoverDshModels(app, settings);
+        const result = await translator.translateStream({ sourceText: "Sample caption", settings, catalog });
+        assert.equal(result.text, "本地测试");
+      }
+      assert.deepEqual(dispatched, [["listed", "model-a", "quick"], ["unlisted", "custom/v2", "quick"]]);
+    } finally { await fiber.dispose(); }
+  });
+
+  it("uses the current adapter's capabilities when an advertised reasoning level or token budget changes", async () => {
+    const oldReasoning = { efforts: [{ id: "high" }], defaultEffort: "high" };
+    const catalog = { flatModels: [{ provider: "p", id: "m", reasoning: oldReasoning }] };
+    let info = { reasoning: oldReasoning, defaultMaxTokens: 512 };
+    const options = [];
+    const llm = { async prepareCall(config, _signal, configure) {
+      return { config: { ...config, ...configure({ maxTokens: 384 }, info) }, async *stream(opts) {
+        options.push(opts);
+        yield { type: "text-delta", text: "ok" };
+        yield { type: "finish", reason: { kind: "stop" } };
+      } };
+    } };
+    const translator = new DshSubtitleTranslator({ llm });
+    const request = { settings: { ...DEFAULT_SETTINGS, reasoningEffort: "high" }, catalog };
+    await translator.translateStream({ ...request, sourceText: "High effort" });
+    assert.equal(options[0].maxTokens, 512);
+    assert.equal(options[0].reasoningEffort, "high");
+    info = { defaultMaxTokens: 192 };
+    await translator.translateStream({ ...request, sourceText: "Replacement adapter" });
+    assert.equal(options[1].reasoningEffort, undefined);
+    assert.equal(options[1].maxTokens, 192);
+  });
+  it("keeps custom routes on empty catalogs and bounds metadata lookups across providers", async () => {
+    let active = 0, peak = 0;
+    const calls = [];
+    const { llm } = createMockLlm({
+      listProviders: () => [{ id: "empty" }, { id: "many" }],
+      listModels: (p) => p === "empty" ? [] : Array.from({ length: 20 }, (_, i) => ({ id: "m" + i })),
+      async resolveModelInfo(p, id) {
+        peak = Math.max(peak, ++active);
+        calls.push([p, id]);
+        await new Promise((resolve) => setImmediate(resolve));
+        active--;
+        return { reasoning: { efforts: [{ id: "quick" }, { id: "deep" }], defaultEffort: "deep" } };
+      }
+    });
+    const settings = { ...DEFAULT_SETTINGS, modelMode: "manual", provider: "empty", model: "custom/v2" };
+    const catalog = await discoverDshModels({ llm }, settings);
+    assert.equal(catalog.flatModels.length, 21);
+    assert.deepEqual(calls[0], ["empty", "custom/v2"]);
+    assert.ok(peak <= 6);
+    assert.equal(resolveTranslationRoute(settings, catalog).effectiveReasoningEffort, "quick");
+    assert.equal(resolveTranslationRoute(DEFAULT_SETTINGS, catalog).provider, "many");
+    const res = await new DshSubtitleTranslator({ llm }).translateStream({ sourceText: "A sentence", settings, catalog });
+    assert.equal(res.route.model, "custom/v2");
+  });
+
+  it("keys cached translations on the actual context, including all eight selected lines", async () => {
+    const { llm, recordedCalls } = createMockLlm();
+    const catalog = await discoverDshModels({ llm });
+    const translator = new DshSubtitleTranslator({ llm });
+    const request = { sourceText: "It was a bank.", settings: { ...DEFAULT_SETTINGS, contextLines: 8 }, catalog };
+    const context = Array.from({ length: 8 }, (_, i) => ({ sourceText: "Line " + i }));
+    await translator.translateStream({ ...request, contextItems: context });
+    assert.match(recordedCalls[0].messages[0].content[0].text, /Line 0[\s\S]*Line 7/);
+    const changed = context.map((c, i) => i === 0 ? { ...c, translatedText: "河岸" } : c);
+    assert.equal((await translator.translateStream({ ...request, contextItems: changed })).cached, false);
+    assert.equal((await translator.translateStream({ ...request, contextItems: changed })).cached, true);
+    await translator.translateStream({ ...request, contextItems: [
+      { sourceText: "Earlier <word>", translatedText: "ancienne traduction", targetLanguage: "fr" }
+    ] });
+    assert.match(recordedCalls[2].messages[0].content[0].text, /Earlier &lt;word&gt;/);
+    assert.doesNotMatch(recordedCalls[2].messages[0].content[0].text, /ancienne traduction/);
+    const off = { ...request, settings: { ...request.settings, contextLines: 0 } };
+    await translator.translateStream({ ...off, contextItems: context });
+    assert.doesNotMatch(recordedCalls[3].messages[0].content[0].text, /<context>/);
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(translator.translateStream({ ...off, signal: ac.signal, onDelta: assert.fail }), { name: "AbortError" });
+  });
+
+  it("times out an adapter that never settles and allows the following translation", async (t) => {
+    const nativeTimer = globalThis.setTimeout;
+    let expire, entered;
+    const preparing = new Promise((resolve) => { entered = resolve; });
+    t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+      if (ms === 22000) expire = fn;
+      return nativeTimer(fn, ms, ...args);
+    });
+    let stalled = true;
+    const llm = { async prepareCall(config) {
+      if (stalled) { entered(); await new Promise(() => {}); }
+      return { config, async *stream() {
+        yield { type: "block-end", index: 0, block: { type: "text", text: "完成" } };
+        yield { type: "finish", reason: { kind: "stop" } };
+      } };
+    } };
+    const translator = new DshSubtitleTranslator({ llm });
+    const request = { sourceText: "Sample", settings: DEFAULT_SETTINGS, catalog: { flatModels: [{ id: "m", provider: "p" }] } };
+    const first = translator.translateStream(request);
+    await preparing;
+    expire();
+    await assert.rejects(first, /请求超时/);
+    stalled = false;
+    assert.equal((await translator.translateStream(request)).text, "完成");
+    assert.equal(translator.lastError, "");
+  });
+
+  it("releases uncooperative adapters on cancellation and suppresses late output and incomplete translations", async () => {
+    const catalog = { available: true, flatModels: [{ id: "m", provider: "p" }] };
+    for (const stall of ["prepare", "stream"]) {
+      let release, entered;
+      const pending = new Promise((resolve) => { release = resolve; });
+      const ready = new Promise((resolve) => { entered = resolve; });
+      let streamCalls = 0;
+      const llm = {
+        async prepareCall(config) {
+          if (stall === "prepare") { entered(); await pending; }
+          return { config, async *stream() {
+            streamCalls++;
+            entered();
+            await pending;
+            yield { type: "text-delta", text: "late result" };
+          } };
+        }
+      };
+      const translator = new DshSubtitleTranslator({ llm });
+      const ac = new AbortController();
+      const result = translator.translateStream({
+        sourceText: "A sentence", settings: DEFAULT_SETTINGS, catalog, signal: ac.signal, onDelta: assert.fail
+      });
+      await ready;
+      ac.abort();
+      try {
+        await assert.rejects(result, { name: "AbortError" });
+      } finally {
+        release();
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(streamCalls, stall === "prepare" ? 0 : 1);
+      assert.equal(translator.cache.size, 0);
+    }
+    let sendFinish = true;
+    const llm = { async prepareCall(config) { return { config, async *stream() {
+      for (const text of ["<th", "ink>working", "</think>", "译"]) yield { type: "text-delta", text };
+      if (sendFinish) yield { type: "finish", reason: { kind: "max-tokens" } };
+    } }; } };
+    const translator = new DshSubtitleTranslator({ llm });
+    const partials = [];
+    await assert.rejects(translator.translateStream({
+      sourceText: "Another line", settings: DEFAULT_SETTINGS, catalog, onDelta: (v) => partials.push(v)
+    }), /token 上限/);
+    assert.deepEqual(partials, ["译"]);
+    sendFinish = false;
+    await assert.rejects(translator.translateStream({
+      sourceText: "Another line", settings: DEFAULT_SETTINGS, catalog
+    }), /结束标记/);
+    assert.equal(translator.cache.size, 0);
+  });
+
   it("strips <think> tags, discovers multi-provider models, routes auto/manual, and caches hits", async () => {
     assert.equal(cleanTranslationOutput("<think>analyzing grammar...</think>实时双语字幕"), "实时双语字幕");
     assert.equal(cleanTranslationOutput("<think>still thinking"), "");
@@ -592,13 +591,12 @@ describe("3. lib/translator.js — discovery, routing, caching, cancellation & t
     assert.equal(manualRoute.model, "claude-sonnet-4");
     assert.equal(manualRoute.effectiveReasoningEffort, "high");
 
-    // Missing manual provider falls back to auto route
+    // A missing manual provider must never send captions to another adapter.
     const fallbackRoute = resolveTranslationRoute(
       { ...DEFAULT_SETTINGS, modelMode: "manual", provider: "removed-provider", model: "gone" },
       catalog
     );
-    assert.equal(fallbackRoute.source, "auto");
-    assert.equal(fallbackRoute.model, "deepseek-chat");
+    assert.equal(fallbackRoute, null);
 
     const streamedPartials = [];
     const translator = new DshSubtitleTranslator({ get: (k) => mockServices[k] });
@@ -621,6 +619,7 @@ describe("3. lib/translator.js — discovery, routing, caching, cancellation & t
       sourceText: "Hello, live captions are ready!",
       settings: { ...DEFAULT_SETTINGS, modelMode: "manual", provider: "codearts", model: "glm-5", reasoningEffort: "auto" },
       catalog,
+      contextItems: [{ sourceText: "Previous line", translatedText: "上一句" }],
       onDelta: (p) => cachedPartials.push(p)
     });
     assert.equal(cachedRes.cached, true);
@@ -917,6 +916,297 @@ describe("3. lib/translator.js — discovery, routing, caching, cancellation & t
 });
 
 describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-updated & overlay IPC sync", () => {
+  it("previews stable short phrases and promotes an identical in-flight request to the final caption", async (t) => {
+    const requests = [];
+    let release;
+    const blocked = new Promise((resolve) => { release = resolve; });
+    const host = await startCaptionHarness(t, { pauseCommitMs: 500, draftIntervalMs: 300 }, {
+      async prepareCall(config) {
+        return { config, async *stream(options) {
+          requests.push(options);
+          yield { type: "text-delta", text: "你" };
+          await blocked;
+          yield { type: "text-delta", text: "好" };
+          yield { type: "finish", reason: { kind: "stop" } };
+        } };
+      }
+    });
+    host.caption("Hi");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests.length, 0);
+    await new Promise((resolve) => setTimeout(resolve, 365));
+    const preview = await host.state();
+    assert.equal(preview.live.translatedText, "你");
+    assert.equal(preview.history.length, 0);
+    await new Promise((resolve) => setTimeout(resolve, 190));
+    const during = await host.state();
+    assert.equal(during.history[0].pending, true);
+    assert.equal(during.history[0].translatedText, "你");
+    assert.equal(during.live, null);
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+    const after = await host.state();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].signal.aborted, false);
+    assert.equal(after.history[0].translatedText, "你好");
+    assert.equal(after.history[0].pending, false);
+    assert.ok(after.history[0].firstVisibleMs >= 300);
+  });
+
+  it("renders the first draft token immediately and keeps the original model timings after completion", async (t) => {
+    let release;
+    const blocked = new Promise((resolve) => { release = resolve; });
+    const renders = [];
+    t.mock.method(NativeOverlayController.prototype, "sendRender", (items) => renders.push(items));
+    let calls = 0;
+    const host = await startCaptionHarness(t, {}, {
+      async prepareCall(config) {
+        calls++;
+        return { config, async *stream() {
+          yield { type: "text-delta", text: "好" };
+          await blocked;
+          yield { type: "finish", reason: { kind: "stop" } };
+        } };
+      }
+    });
+    await host.state();
+    const sse = host.openSseClient();
+    try {
+      host.caption("Yes!");
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(renders.at(-1).at(-1).translatedText, "好");
+      assert.ok(sse.events.some((e) => e.event === "live" && e.data.live?.translatedText === "好"));
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      release();
+      await new Promise((resolve) => setImmediate(resolve));
+      host.caption("");
+      const state = await host.state();
+      assert.equal(calls, 1);
+      assert.equal(state.history[0].cached, false);
+      assert.ok(state.history[0].latencyMs > 0);
+      assert.equal(state.status.lastLatencyMs, state.history[0].latencyMs);
+      assert.equal(state.history[0].translatedText, "好");
+    } finally { release(); sse.close(); }
+  });
+
+  it("uses one FIFO worker and a newest-first worker while preserving history order and cancelling both", async (t) => {
+    const requests = [];
+    const host = await startCaptionHarness(t, { translateLiveDraft: false, prioritizeLive: true }, {
+      async prepareCall(config) {
+        return { config, async *stream(options) {
+          const prompt = options.messages[0].content[0].text;
+          const source = /<translate>(.*?)<\/translate>/.exec(prompt)[1];
+          await new Promise((release) => requests.push({ source, release, signal: options.signal }));
+          yield { type: "text-delta", text: "译 " + source };
+          yield { type: "finish", reason: { kind: "stop" } };
+        } };
+      }
+    });
+    const tick = () => new Promise((resolve) => setImmediate(resolve));
+    const lines = ["One.", "Two.", "Three.", "Four.", "Five."];
+    host.caption(lines.join(" ") + " Continuing");
+    await tick();
+    assert.deepEqual(requests.map((r) => r.source), ["One.", "Five."]);
+    assert.equal((await host.state()).status.queuedTranslations, 3);
+    requests[1].release();
+    await tick();
+    assert.equal(requests[2].source, "Four.");
+    assert.equal((await host.state()).history[4].translatedText, "译 Five.");
+    requests[0].release();
+    await tick();
+    assert.equal(requests[3].source, "Two.");
+    host.patch({ prioritizeLive: false });
+    requests[3].release();
+    await tick();
+    assert.equal(requests.length, 4);
+    requests[2].release();
+    await tick();
+    assert.equal(requests[4].source, "Three.");
+    requests[4].release();
+    await tick();
+    assert.deepEqual((await host.state()).history.map((e) => e.translatedText), lines.map((s) => "译 " + s));
+    host.patch({ prioritizeLive: true });
+    host.caption(lines.join(" ") + " Continuing. Six. Seven. More");
+    await tick();
+    assert.equal(requests.length, 7);
+    await host.invokeApi("POST", "/action", { action: "clear-history" });
+    for (const r of requests.slice(5)) {
+      assert.equal(r.signal.aborted, true);
+      r.release();
+    }
+    await tick();
+    assert.deepEqual((await host.state()).history, []);
+  });
+
+  it("does not delay a manually selected route for an unrelated slow catalog", async (t) => {
+    let release;
+    const delayed = new Promise((resolve) => { release = resolve; });
+    const host = await startCaptionHarness(t, { modelMode: "manual", provider: "workbuddy", model: "custom/v2" }, {
+      async listModels(p) {
+        if (p === "codearts") await delayed;
+        return [];
+      }
+    });
+    try {
+      host.caption("Yes!");
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(host.recordedCalls.length, 1);
+      assert.equal(host.recordedCalls[0].provider, "workbuddy");
+      assert.equal(host.recordedCalls[0].model, "custom/v2");
+    } finally { release(); }
+  });
+
+  it("keeps translating during a routine refresh but waits after the DSH default changes", async (t) => {
+    const host = await startCaptionHarness(t, { translateLiveDraft: false });
+    await host.state();
+    const tick = () => new Promise((resolve) => setImmediate(resolve));
+    const original = host.llm.listModels;
+    let release;
+    const delayed = new Promise((resolve) => { release = resolve; });
+    host.llm.listModels = async (id) => {
+      if (id === "codearts") await delayed;
+      return original(id);
+    };
+    const refreshing = host.invokeApi("GET", "/models");
+    try {
+      host.caption("One. Two.");
+      await tick();
+      assert.equal(host.recordedCalls.length, 1);
+      host.mockServices.agentDefaultModel.currentSelection = () => ({ provider: "codearts", model: "glm-5" });
+      host.caption("One. Two. Three.");
+      await tick();
+      assert.equal(host.recordedCalls.length, 1);
+    } finally { release(); await refreshing; }
+    await tick();
+    assert.equal(host.recordedCalls.length, 2);
+    assert.equal(host.recordedCalls[1].provider, "codearts");
+  });
+
+  it("starts capture during model discovery and coalesces refreshes without losing adapter changes", async (t) => {
+    saveSettings({ ...DEFAULT_SETTINGS, translateLiveDraft: false });
+    let release;
+    const discovery = new Promise((resolve) => { release = resolve; });
+    let scans = 0;
+    let overlay;
+    t.mock.method(NativeOverlayController.prototype, "start", async function () {
+      overlay = this;
+      this.child = { exitCode: null };
+    });
+    t.mock.method(NativeOverlayController.prototype, "stop", async function () { this.child = null; });
+    const host = createHostHarness({
+      listProviders: () => [{ id: "p" }],
+      async listModels() {
+        const generation = ++scans;
+        await discovery;
+        return [{ id: "m" + generation }];
+      }
+    });
+    try {
+      const reads = [host.invokeApi("GET", "/state"), host.invokeApi("GET", "/models")];
+      const changed = host.emitHostEvent("llm/models-updated", "p");
+      const toggle = await host.invokeApi("POST", "/toggle", { enabled: true });
+      assert.equal(toggle.data.status.running, true);
+      overlay.emit("raw_caption", { text: "Caption before provider is ready", ts: Date.now() });
+      assert.equal(host.openSseClient().events[0].data.live.sourceText, "Caption before provider is ready");
+      release();
+      await changed;
+      for (const result of await Promise.all(reads)) assert.equal(result.data.catalog.flatModels[0].id, "m2");
+      await host.invokeApi("GET", "/state");
+      assert.equal(scans, 2);
+      await host.invokeApi("GET", "/models");
+      assert.equal(scans, 3);
+    } finally { release(); await host.cleanup(); }
+  });
+
+  it("restarts a pending translation in the new language and cancels active and queued work when disabled", async () => {
+    saveSettings(DEFAULT_SETTINGS);
+    let enterStream;
+    const started = () => new Promise((resolve) => { enterStream = resolve; });
+    let hold = true;
+    const signals = [];
+    const host = createHostHarness({ async prepareCall(config) {
+      return { config, async *stream(options) {
+        signals.push(options.signal);
+        yield { type: "text-delta", text: hold ? "old partial" : "新しい訳文" };
+        if (hold) {
+          enterStream();
+          await new Promise(() => {}); // Adapter deliberately ignores cancellation.
+        }
+        yield { type: "finish", reason: { kind: "stop" } };
+      } };
+    } });
+    try {
+      const waiting = started();
+      const first = host.invokeApi("POST", "/test-translate", { text: "First caption" });
+      await waiting;
+      hold = false;
+      await host.invokeApi("POST", "/settings", { targetLanguage: "ja" });
+      const translated = (await first).data.entry;
+      assert.equal(translated.translatedText, "新しい訳文");
+      assert.equal(translated.pending, false);
+      assert.ok(translated.firstTextMs >= 0 && translated.firstTextMs <= translated.latencyMs);
+      assert.equal(signals[0].aborted, true);
+      assert.equal(signals.length, 2);
+
+      hold = true;
+      const waitingAgain = started();
+      const active = host.invokeApi("POST", "/test-translate", { text: "Second caption" });
+      await waitingAgain;
+      const queued = host.invokeApi("POST", "/test-translate", { text: "Third caption" });
+      assert.equal((await host.invokeApi("GET", "/state")).data.status.queuedTranslations, 1);
+      await host.invokeApi("POST", "/settings", { translationEnabled: false });
+      assert.equal((await active).status, 409);
+      assert.equal((await queued).status, 409);
+      assert.equal((await host.invokeApi("POST", "/test-translate", {})).status, 409);
+      assert.equal(signals.length, 3);
+      const state = (await host.invokeApi("GET", "/state")).data;
+      assert.equal(state.history.length, 3);
+      assert.equal(state.history[0].translatedText, "新しい訳文");
+      assert.ok(state.history.slice(1).every((e) => !e.pending && !e.translatedText));
+    } finally { await host.cleanup(); }
+  });
+
+  it("isolates ASR revisions, keeps the final utterance on stop, and excludes cleared text from subsequent snapshots", async (t) => {
+    saveSettings(DEFAULT_SETTINGS);
+    let overlay, firstToken;
+    const streaming = new Promise((resolve) => { firstToken = resolve; });
+    t.mock.method(NativeOverlayController.prototype, "start", async function () {
+      overlay = this;
+      this.child = { exitCode: null };
+    });
+    t.mock.method(NativeOverlayController.prototype, "stop", async function () { this.child = null; });
+    let draftSignal;
+    const host = createHostHarness({ async prepareCall(config) { return {
+      config, async *stream(options) {
+        draftSignal = options.signal;
+        yield { type: "text-delta", text: "旧草稿" };
+        firstToken();
+        await new Promise(() => {});
+      }
+    }; } });
+    try {
+      await host.invokeApi("POST", "/toggle", { enabled: true });
+      const emit = (text) => overlay.emit("raw_caption", { text, ts: Date.now() });
+      const state = async () => (await host.invokeApi("GET", "/state")).data;
+      emit("Original live words");
+      await streaming;
+      emit("Revised utterance");
+      assert.equal(draftSignal.aborted, true);
+      assert.equal((await state()).live.translatedText, "");
+      await host.invokeApi("POST", "/settings", { translationEnabled: false });
+      await host.invokeApi("POST", "/action", { action: "clear-history" });
+      emit("Revised utterance. Brand new words");
+      assert.equal((await state()).live.sourceText, "Brand new words");
+      await host.invokeApi("POST", "/toggle", { enabled: false });
+      emit("Late IPC frame");
+      const stopped = await state();
+      assert.equal(stopped.live, null);
+      assert.deepEqual(stopped.history.map((e) => e.sourceText), ["Brand new words"]);
+      assert.equal(stopped.history[0].pending, false);
+      assert.equal((await host.invokeApi("GET", "/export?format=txt")).data.count, 1);
+    } finally { await host.cleanup(); }
+  });
+
   it("enforces auth fence, /state, /models, /settings, /theme, /action, /export & invalid JSON", async () => {
     saveSettings(DEFAULT_SETTINGS);
     const host = createHostHarness();
@@ -1584,6 +1874,42 @@ describe("4. lib/index.js — HTTP/SSE routes, theme, serialized queue, models-u
 });
 
 describe("5. lib/runtime-builder.js & native/DshCaptions.cs — fingerprint, lock-safe pendingRestart, and IPC smoke", () => {
+  it("native cleanup closes only its owned process when another instance of the same executable exists", {
+    skip: !HAS_WINDOWS_CSC && "Requires Windows with 64-bit .NET csc.exe"
+  }, async () => {
+    const { exePath } = await ensureOverlayExecutable();
+    // Exercise the compiled bridge with two test-owned sleepers. No Windows
+    // Live Captions session, speech pack or audio input is needed.
+    const script = `
+$ErrorActionPreference = 'Stop'
+$assembly = [Reflection.Assembly]::LoadFrom($env:DSH_CAPTIONS_TEST_EXE)
+$bridgeType = $assembly.GetType('DshCaptions.LiveCaptionsBridge', $true)
+$bridge = [Activator]::CreateInstance($bridgeType, $true)
+$ownedField = $bridgeType.GetField('_ownedProcess', [Reflection.BindingFlags]'Instance,NonPublic')
+$watch = $null
+$other = $null
+$owned = Start-Process powershell.exe -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep 30"' -WindowStyle Hidden -PassThru
+try {
+    $watch = [Diagnostics.Process]::GetProcessById($owned.Id)
+    $other = Start-Process powershell.exe -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep 30"' -WindowStyle Hidden -PassThru
+    $ownedField.SetValue($bridge, $owned)
+    $bridge.StopAndCleanup()
+    $bridge.StopAndCleanup()
+    if (-not $watch.WaitForExit(3000) -or $other.HasExited) { throw 'Process ownership mismatch' }
+} finally {
+    foreach ($proc in @($watch, $other)) {
+        if ($null -ne $proc) {
+            if (-not $proc.HasExited) { $proc.Kill() }
+            $proc.Dispose()
+        }
+    }
+    $owned.Dispose()
+}`;
+    await promisify(execFile)("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")
+    ], { windowsHide: true, timeout: 15000, env: { ...process.env, DSH_CAPTIONS_TEST_EXE: exePath } });
+  });
+
   it("computes source fingerprint & runtime status accurately", () => {
     const fp = getSourceFingerprint();
     assert.match(fp, /^[a-f0-9]{16}$/);
@@ -2039,6 +2365,47 @@ describe("6. lib/client.js — DSH frontend React UI, SSE sync, rollback, export
     };
   }
 
+  it("keeps newer streamed captions during a slow state load and submits custom model IDs from an empty catalog", async () => {
+    let resolveState;
+    const stateResponse = new Promise((resolve) => { resolveState = resolve; });
+    const initial = {
+      ok: true, settings: { ...DEFAULT_SETTINGS }, languages: [],
+      catalog: { providers: [{ id: "local", name: "Local", models: [] }], flatModels: [] },
+      status: { running: false }, runtime: { liveCaptionsInstalled: true }, history: [], live: null
+    };
+    const posted = [];
+    const ui = mountClientHarness(async (url, opts) => {
+      if (url.endsWith("/state")) return stateResponse;
+      if (url.endsWith("/settings")) {
+        const patch = JSON.parse(opts.body);
+        posted.push(patch);
+        return { ok: true, json: async () => ({ ok: true, settings: { ...initial.settings, ...patch } }) };
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    });
+    try {
+      const es = ui.eventSources[0];
+      es.emit("init", initial);
+      es.emit("entry", { entry: { id: "new", seq: 1, sourceText: "Newer caption", createdAt: Date.now() } });
+      resolveState({ ok: true, json: async () => initial });
+      await ui.flush();
+      assert.match(ui.getText(ui.getTree()), /Newer caption/);
+      const select = ui.findAll((n) => n.props?.["aria-label"] === "翻译模型")[0];
+      const option = ui.findAll((n) => n.type === "option" && ui.getText(n) === "输入模型 ID…")[0];
+      select.props.onChange({ target: { value: option.props.value } });
+      await ui.flush();
+      ui.findAll((n) => n.props?.["aria-label"] === "模型 ID")[0].props.onChange({ target: { value: "custom/v2" } });
+      await ui.flush();
+      const form = ui.findAll((n) => n.type === "form" && ui.getText(n).includes("使用模型"))[0];
+      await form.props.onSubmit({ preventDefault() {} });
+      await ui.flush();
+      assert.deepEqual(posted, [{ modelMode: "manual", provider: "local", model: "custom/v2" }]);
+      es.emit("settings", { settings: { ...initial.settings, translationEnabled: false } });
+      await ui.flush();
+      assert.equal(ui.findAll((n) => n.type === "button" && ui.getText(n) === "测试翻译")[0].props.disabled, true);
+    } finally { ui.unmount(); }
+  });
+
   it("renders error/retry on initial /state failure, SSE reconnect banner, .TXT export, clipboard fallback, sliders, catalog sync, rollback & customPrompt pre-flush", async () => {
     let failInitialState = true;
     let failNextSettings = false;
@@ -2296,17 +2663,24 @@ describe("6. lib/client.js — DSH frontend React UI, SSE sync, rollback, export
         /body\[data-ds-dark-theme\]:not\(\[data-ds-dark-theme="false"\]\):not\(\[data-ds-dark-theme="0"\]\) \.dcap-wrap/
       );
 
-      // 9) Multi-slider debounce merge (R2-A02): changing two different sliders within 90ms merges into one POST
+      // 9) Live priority is opt-in. Changing several sliders merges into one POST.
+      const prioritySwitch = ui.findAll((n) => n.props?.role === "switch" && n.props["aria-label"] === "实时优先")[0];
+      assert.equal(prioritySwitch.props["aria-checked"], "false");
+      await prioritySwitch.props.onClick();
+      await ui.flush();
+      assert.ok(apiCalls.some((c) => c.url === "/dsh-captions/api/settings" && c.body?.prioritizeLive === true));
       const callsBeforeSliders = apiCalls.length;
       const fontSlider = ui.findAll((n) => n.type === "input" && n.props?.["aria-label"] === "主字幕字号")[0];
       const opacitySlider = ui.findAll((n) => n.type === "input" && n.props?.["aria-label"] === "背景不透明度")[0];
       fontSlider.props.onChange({ target: { value: "26" } });
       opacitySlider.props.onChange({ target: { value: "72" } });
+      sliderByLabel["停顿定稿时间"].props.onChange({ target: { value: "900" } });
+      sliderByLabel["预译最小间隔"].props.onChange({ target: { value: "450" } });
       await new Promise((r) => setTimeout(r, 140));
       await ui.flush();
       const sliderPosts = apiCalls.slice(callsBeforeSliders).filter((c) => c.url === "/dsh-captions/api/settings");
       assert.equal(sliderPosts.length, 1);
-      assert.deepEqual(sliderPosts[0].body, { fontSize: 26, opacity: 72 });
+      assert.deepEqual(sliderPosts[0].body, { fontSize: 26, opacity: 72, pauseCommitMs: 900, draftIntervalMs: 450 });
 
       // 10) "重编悬浮窗" button invokes rebuild-overlay and dismissible .dcap-notice-close clears notice (R2-A05-C)
       const rebuildBtn = findBtn("重编悬浮窗");

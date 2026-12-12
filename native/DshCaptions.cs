@@ -105,6 +105,9 @@ namespace DshCaptions
         public static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -520,6 +523,7 @@ namespace DshCaptions
         public string sourceLanguage = "auto";
         public string targetLanguage = "zh-CN";
         public bool translateLiveDraft = true;
+        public bool prioritizeLive = false;
         public bool hideSystemCaptions = true;
         public string displayMode = "bilingual-trans-first";
         public bool clickThrough = false;
@@ -551,6 +555,7 @@ namespace DshCaptions
             if (d.TryGetValue("sourceLanguage", out v) && v is string) sourceLanguage = (string)v;
             if (d.TryGetValue("targetLanguage", out v) && v is string) targetLanguage = (string)v;
             if (d.TryGetValue("translateLiveDraft", out v) && v is bool) translateLiveDraft = (bool)v;
+            if (d.TryGetValue("prioritizeLive", out v) && v is bool) prioritizeLive = (bool)v;
             if (d.TryGetValue("hideSystemCaptions", out v) && v is bool) hideSystemCaptions = (bool)v;
             if (d.TryGetValue("displayMode", out v) && v is string) displayMode = (string)v;
             if (d.TryGetValue("clickThrough", out v) && v is bool) clickThrough = (bool)v;
@@ -693,9 +698,12 @@ namespace DshCaptions
         private volatile bool _forceRevealOnce = false;
         private volatile bool _awaitingSetupConsent = false;
         private int _cleanedUp = 0;
-        private bool _spawnedByUs = false;
+        private readonly object _windowSync = new object();
+        private Process _ownedProcess;
         private IntPtr _trackedHwnd = IntPtr.Zero;
+        private uint _trackedProcessId;
         private IntPtr _savedExStyle = IntPtr.Zero;
+        private bool _hasSavedExStyle;
         private bool _hasSavedPos = false;
         private int _savedX = 120;
         private int _savedY = 120;
@@ -707,6 +715,7 @@ namespace DshCaptions
 
         public void SetHideSystemWindow(bool hide)
         {
+            if (_hideSystemWindow == hide) return;
             _hideSystemWindow = hide;
             if (!hide)
             {
@@ -744,55 +753,48 @@ namespace DshCaptions
             }
             catch { }
 
-            if (_spawnedByUs)
+            lock (_windowSync)
             {
-                // Terminate without flashing the hidden system caption bar back on screen
-                try
+                bool closedTrackedWindow = false;
+                if (_ownedProcess != null)
                 {
-                    Process[] procs = Process.GetProcessesByName("LiveCaptions");
-                    if (procs != null)
+                    try
                     {
-                        for (int i = 0; i < procs.Length; i++)
+                        if (!_ownedProcess.HasExited)
                         {
-                            Process proc = procs[i];
-                            if (proc == null) continue;
-                            try
-                            {
-                                if (!proc.HasExited) proc.Kill();
-                            }
-                            catch { }
-                            finally
-                            {
-                                try { proc.Dispose(); } catch { }
-                            }
+                            uint ownedId = (uint)_ownedProcess.Id;
+                            _ownedProcess.Kill();
+                            closedTrackedWindow = _trackedProcessId == ownedId;
                         }
                     }
+                    catch { }
+                    finally { _ownedProcess.Dispose(); _ownedProcess = null; }
                 }
-                catch { }
-            }
-            else
-            {
-                // User had opened LiveCaptions manually prior to us -> restore its exact screen position
-                RestoreSystemWindowPosition(false);
+                if (!closedTrackedWindow && _currentlyHiddenOffscreen)
+                {
+                    RestoreSystemWindowPosition(false);
+                }
             }
         }
 
         private void CaptureOriginalWindowMetadata(IntPtr hWnd)
         {
-            if (_trackedHwnd != hWnd)
+            uint processId;
+            Win32.GetWindowThreadProcessId(hWnd, out processId);
+            if (_trackedHwnd != hWnd || _trackedProcessId != processId)
             {
                 _trackedHwnd = hWnd;
+                _trackedProcessId = processId;
                 _hasSavedPos = false;
+                _currentlyHiddenOffscreen = false;
                 _appliedLayeredAlpha = false;
                 _lastAppliedAlpha = -1;
                 try
                 {
-                    long rawEx = Win32.GetWindowLongPtr(hWnd, Win32.GWL_EXSTYLE).ToInt64();
-                    // Strip flags we ourselves inject so RestoreSystemWindowPosition always produces an interactive bar
-                    long cleanEx = rawEx & ~((long)Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE);
-                    _savedExStyle = new IntPtr(cleanEx);
+                    _savedExStyle = Win32.GetWindowLongPtr(hWnd, Win32.GWL_EXSTYLE);
+                    _hasSavedExStyle = true;
                 }
-                catch { _savedExStyle = IntPtr.Zero; }
+                catch { _hasSavedExStyle = false; }
             }
             if (_hasSavedPos) return;
             try
@@ -897,11 +899,9 @@ namespace DshCaptions
         private void RestoreSystemWindowPosition(bool activate)
         {
             IntPtr hWnd = _trackedHwnd;
-            if (hWnd == IntPtr.Zero || !Win32.IsWindow(hWnd))
-            {
-                hWnd = Win32.FindWindow("LiveCaptionsDesktopWindow", null);
-            }
-            if (hWnd == IntPtr.Zero) return;
+            uint processId;
+            if (hWnd == IntPtr.Zero || !Win32.IsWindow(hWnd) ||
+                Win32.GetWindowThreadProcessId(hWnd, out processId) == 0 || processId != _trackedProcessId) return;
 
             try
             {
@@ -911,7 +911,7 @@ namespace DshCaptions
                     _appliedLayeredAlpha = false;
                     _lastAppliedAlpha = -1;
                 }
-                if (_savedExStyle != IntPtr.Zero)
+                if (_hasSavedExStyle)
                 {
                     Win32.SetWindowLongPtr(hWnd, Win32.GWL_EXSTYLE, _savedExStyle);
                 }
@@ -948,6 +948,28 @@ namespace DshCaptions
                 _currentlyHiddenOffscreen = false;
             }
             catch { }
+        }
+
+        private void UpdateWindowVisibility(IntPtr hWnd, bool readyToWake)
+        {
+            lock (_windowSync)
+            {
+                if (!_running) return;
+                CaptureOriginalWindowMetadata(hWnd);
+                if (_forceRevealOnce)
+                {
+                    _forceRevealOnce = false;
+                    RestoreSystemWindowPosition(true);
+                }
+                else if (_hideSystemWindow && !_awaitingSetupConsent)
+                {
+                    HideOffscreen(hWnd, readyToWake);
+                }
+                else if (_currentlyHiddenOffscreen || !Win32.IsWindowVisible(hWnd))
+                {
+                    RestoreSystemWindowPosition(_awaitingSetupConsent);
+                }
+            }
         }
 
         private static AutomationElement FindCaptionsElement(AutomationElement root)
@@ -1065,6 +1087,8 @@ namespace DshCaptions
 
         private void WorkerLoop()
         {
+            int sessionId;
+            using (Process self = Process.GetCurrentProcess()) { sessionId = self.SessionId; }
             DateTime lastLaunchAttempt = DateTime.MinValue;
             DateTime spawnBurstUntil = DateTime.MinValue;
             DateTime lastSetupProbe = DateTime.MinValue;
@@ -1085,6 +1109,7 @@ namespace DshCaptions
                     {
                         captionsEl = null;
                         boundHwnd = IntPtr.Zero;
+                        lastSentCaption = null;
                         _awaitingSetupConsent = false;
                         lastSetupProbe = DateTime.MinValue;
                         firstHwndSeenUtc = DateTime.MinValue;
@@ -1097,26 +1122,29 @@ namespace DshCaptions
                             Process[] existing = Process.GetProcessesByName("LiveCaptions");
                             if (existing != null)
                             {
-                                hasExisting = existing.Length > 0;
                                 for (int i = 0; i < existing.Length; i++)
                                 {
-                                    if (existing[i] != null)
-                                    {
-                                        try { existing[i].Dispose(); } catch { }
-                                    }
+                                    try { if (existing[i].SessionId == sessionId) hasExisting = true; }
+                                    catch { }
+                                    finally { existing[i].Dispose(); }
                                 }
                             }
                             if (!hasExisting)
                             {
-                                _spawnedByUs = true;
                                 _lastSpawnUtc = DateTime.UtcNow;
                                 try
                                 {
-                                    var psi = new ProcessStartInfo("LiveCaptions.exe");
+                                    var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "LiveCaptions.exe"));
                                     psi.UseShellExecute = true;
                                     psi.WindowStyle = _hideSystemWindow ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal;
-                                    using (Process started = Process.Start(psi))
+                                    lock (_windowSync)
                                     {
+                                        if (!_running) return;
+                                        if (_ownedProcess == null || _ownedProcess.HasExited)
+                                        {
+                                            if (_ownedProcess != null) _ownedProcess.Dispose();
+                                            _ownedProcess = Process.Start(psi);
+                                        }
                                     }
                                 }
                                 catch (Exception ex)
@@ -1145,26 +1173,12 @@ namespace DshCaptions
                     }
 
                     if (firstHwndSeenUtc == DateTime.MinValue) firstHwndSeenUtc = DateTime.UtcNow;
-                    CaptureOriginalWindowMetadata(hWnd);
-
                     // Wait ~220ms after Hidden spawn (so LiveCaptions' own WinMain completes ShowWindow(SW_HIDE)),
                     // then wake it with SW_SHOWNOACTIVATE while already alpha=0 & offscreen so WinUI mounts UIA.
                     bool readyToWake = (_lastSpawnUtc == DateTime.MinValue)
                         || ((DateTime.UtcNow - _lastSpawnUtc).TotalMilliseconds >= 220);
 
-                    if (_forceRevealOnce)
-                    {
-                        _forceRevealOnce = false;
-                        RestoreSystemWindowPosition(true);
-                    }
-                    else if (_hideSystemWindow && !_awaitingSetupConsent)
-                    {
-                        HideOffscreen(hWnd, readyToWake);
-                    }
-                    else if (!_hideSystemWindow && (_currentlyHiddenOffscreen || !Win32.IsWindowVisible(hWnd)))
-                    {
-                        RestoreSystemWindowPosition(false);
-                    }
+                    UpdateWindowVisibility(hWnd, readyToWake);
 
                     if (captionsEl == null || boundHwnd != hWnd)
                     {
@@ -1188,10 +1202,10 @@ namespace DshCaptions
                             if ((DateTime.UtcNow - lastSetupProbe).TotalMilliseconds > 1200)
                             {
                                 lastSetupProbe = DateTime.UtcNow;
-                                if (_hideSystemWindow && HasRealSetupConsentButton(root))
+                                if (HasRealSetupConsentButton(root))
                                 {
                                     _awaitingSetupConsent = true;
-                                    if (_currentlyHiddenOffscreen) RestoreSystemWindowPosition(true);
+                                    UpdateWindowVisibility(hWnd, true);
                                     if (lastReportedState != "setup_required")
                                     {
                                         lastReportedState = "setup_required";
@@ -1206,12 +1220,12 @@ namespace DshCaptions
                                     if (uiaAlive)
                                     {
                                         _awaitingSetupConsent = false;
-                                        string detail = string.IsNullOrEmpty(readyHint) ? "实时字幕已静默就绪 · 正在聆听音频" : readyHint;
-                                        if (lastReportedState != "capturing" || lastReportedDetail != detail)
+                                        string detail = string.IsNullOrEmpty(readyHint) ? "已连接系统字幕窗口 · 等待识别文本" : readyHint;
+                                        if (lastReportedState != "waiting_for_text" || lastReportedDetail != detail)
                                         {
-                                            lastReportedState = "capturing";
+                                            lastReportedState = "waiting_for_text";
                                             lastReportedDetail = detail;
-                                            IpcOut.SendStatus("capturing", detail);
+                                            IpcOut.SendStatus(lastReportedState, detail);
                                         }
                                     }
                                     else if ((DateTime.UtcNow - firstHwndSeenUtc).TotalMilliseconds > 6000)
@@ -1234,10 +1248,7 @@ namespace DshCaptions
                     if (_awaitingSetupConsent)
                     {
                         _awaitingSetupConsent = false;
-                        if (_hideSystemWindow)
-                        {
-                            HideOffscreen(hWnd, true);
-                        }
+                        UpdateWindowVisibility(hWnd, true);
                     }
 
                     if (lastReportedState != "capturing")
@@ -2206,6 +2217,7 @@ namespace DshCaptions
 
         private DshSwitch _chkTranslate;
         private DshSwitch _chkDraft;
+        private DshSwitch _chkPrioritizeLive;
         private DshSwitch _chkHideSys;
         private DshSwitch _chkClickThrough;
         private DshDarkComboBox _cmbModel;
@@ -2748,6 +2760,12 @@ namespace DshCaptions
             _chkDraft = MakeSwitch("说话过程中流式预译", cp, cy, ci);
             _chkDraft.CheckedChanged += delegate { if (!_suppressEvents) EmitOne("translateLiveDraft", _chkDraft.Checked); };
             cardModel.Controls.Add(_chkDraft);
+            cy += S(31);
+            cardModel.DividerYs.Add(cy);
+            cy += S(6);
+            _chkPrioritizeLive = MakeSwitch("实时优先（最多并行翻译两句）", cp, cy, ci);
+            _chkPrioritizeLive.CheckedChanged += delegate { if (!_suppressEvents) EmitOne("prioritizeLive", _chkPrioritizeLive.Checked); };
+            cardModel.Controls.Add(_chkPrioritizeLive);
             cy += S(33);
 
             cardModel.Height = cy;
@@ -2937,12 +2955,12 @@ namespace DshCaptions
             if (_onPatch != null) _onPatch(patch);
         }
 
-        private static void SelectByValue(ComboBox cmb, string val)
+        private static void SelectByValue(ComboBox cmb, string val, bool exact = false)
         {
             for (int i = 0; i < cmb.Items.Count; i++)
             {
                 var it = cmb.Items[i] as ComboItem;
-                if (it != null && string.Equals(it.Value, val, StringComparison.OrdinalIgnoreCase))
+                if (it != null && string.Equals(it.Value, val, exact ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
                 {
                     cmb.SelectedIndex = i;
                     return;
@@ -3017,36 +3035,44 @@ namespace DshCaptions
             _chkTranslate.Checked = _cfg.translationEnabled;
             _chkDraft.Checked = _cfg.translateLiveDraft;
             _chkDraft.Enabled = _cfg.translationEnabled;
+            _chkPrioritizeLive.Checked = _cfg.prioritizeLive;
+            _chkPrioritizeLive.Enabled = _cfg.translationEnabled;
             _chkHideSys.Checked = _cfg.hideSystemCaptions;
             _chkClickThrough.Checked = _cfg.clickThrough;
 
             // Populate models only when catalog changed and dropdown is closed
+            string modelVal = (_cfg.modelMode == "manual" && !string.IsNullOrEmpty(_cfg.provider) && !string.IsNullOrEmpty(_cfg.model))
+                ? (_cfg.provider + ":::" + _cfg.model)
+                : "__auto__";
             var mSigSb = new StringBuilder();
-            mSigSb.Append(_catalog.activeModelName);
+            mSigSb.Append(modelVal).Append('|').Append(_catalog.activeModelName);
             for (int i = 0; i < _catalog.models.Count; i++)
             {
-                mSigSb.Append('|').Append(_catalog.models[i].provider).Append(':').Append(_catalog.models[i].id);
+                ModelEntry m = _catalog.models[i];
+                mSigSb.Append('|').Append(m.provider).Append(':').Append(m.id).Append(':').Append(m.providerName).Append(':').Append(m.name);
             }
             string mSig = mSigSb.ToString();
             if (!_comboOpen && mSig != _lastModelListSig)
             {
                 _lastModelListSig = mSig;
                 _cmbModel.Items.Clear();
-                string autoLabel = !string.IsNullOrEmpty(_catalog.activeModelName)
+                string autoLabel = modelVal == "__auto__" && !string.IsNullOrEmpty(_catalog.activeModelName)
                     ? "✦ 自动 (" + _catalog.activeModelName + ")"
                     : "✦ 自动 (跟随 DSH 默认)";
                 _cmbModel.Items.Add(new ComboItem("__auto__", autoLabel));
+                bool foundSelection = modelVal == "__auto__";
                 for (int i = 0; i < _catalog.models.Count; i++)
                 {
                     ModelEntry m = _catalog.models[i];
                     string disp = "[" + m.providerName + "] " + m.name;
-                    _cmbModel.Items.Add(new ComboItem(m.provider + ":::" + m.id, disp));
+                    string value = m.provider + ":::" + m.id;
+                    if (value == modelVal) foundSelection = true;
+                    _cmbModel.Items.Add(new ComboItem(value, disp));
                 }
+                if (!foundSelection)
+                    _cmbModel.Items.Add(new ComboItem(modelVal, "[" + _cfg.provider + "] " + _cfg.model + "（未列出）"));
             }
-            string modelVal = (_cfg.modelMode == "manual" && !string.IsNullOrEmpty(_cfg.provider) && !string.IsNullOrEmpty(_cfg.model))
-                ? (_cfg.provider + ":::" + _cfg.model)
-                : "__auto__";
-            if (!_comboOpen) SelectByValue(_cmbModel, modelVal);
+            if (!_comboOpen) SelectByValue(_cmbModel, modelVal, true);
             _cmbModel.Enabled = _cfg.translationEnabled;
             _cmbModel.Invalidate();
 
